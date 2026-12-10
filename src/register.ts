@@ -14,6 +14,7 @@ import {
 	credentialScope,
 	encryptedSecretStorage,
 } from "./sync/credentials";
+import { DeviceVerificationStore } from "./sync/device-verification-store";
 import { loadSettings } from "./sync/settings";
 import { VerificationCache } from "./sync/verification-cache";
 import { COMPARISON_VIEW_TYPE, ComparisonView } from "./ui/comparison-view";
@@ -21,7 +22,12 @@ export async function registerPlain(plugin: Plugin) {
 	const raw: unknown = await plugin.loadData();
 	let comparisonGeneration = 0;
 	let connectionGeneration = 0;
-	const verificationCache = new VerificationCache();
+	const adapter = plugin.app.vault.adapter;
+	const verificationCache = new VerificationCache(
+		adapter instanceof FileSystemAdapter
+			? new DeviceVerificationStore(adapter.getBasePath())
+			: undefined,
+	);
 	let cachedPassword: string | undefined;
 	let saving: Promise<unknown> = Promise.resolve();
 	let pendingSettings = 0;
@@ -45,6 +51,13 @@ export async function registerPlain(plugin: Plugin) {
 		() => settings,
 		() => encryptedSecretStorage(plugin.app.secretStorage),
 	);
+	function invalidateViews() {
+		cachedPassword = undefined;
+		connectionGeneration++;
+		host.invalidateComparison();
+		for (const leaf of plugin.app.workspace.getLeavesOfType(SYNC_VIEW_TYPE))
+			if (leaf.view instanceof PlainPreview) leaf.view.invalidatePreview();
+	}
 	const host: PlainHost = {
 		app: plugin.app,
 		plugin,
@@ -58,11 +71,7 @@ export async function registerPlain(plugin: Plugin) {
 		},
 		connectionChanged: () => {
 			verificationCache.clear();
-			cachedPassword = undefined;
-			connectionGeneration++;
-			host.invalidateComparison();
-			for (const leaf of plugin.app.workspace.getLeavesOfType(SYNC_VIEW_TYPE))
-				if (leaf.view instanceof PlainPreview) leaf.view.invalidatePreview();
+			invalidateViews();
 		},
 		rememberPassword: (enabled) => {
 			const scope = credentialScope(settings);
@@ -105,18 +114,21 @@ export async function registerPlain(plugin: Plugin) {
 			host.connectionChanged();
 		},
 		preview: async (onProgress, mode = "incremental") => {
+			const generation = connectionGeneration;
 			try {
-				const generation = connectionGeneration,
-					password = host.password;
-				if (password !== cachedPassword) verificationCache.clear();
+				const password = host.password;
+				if (cachedPassword !== undefined && password !== cachedPassword)
+					verificationCache.clear();
 				cachedPassword = password;
 				const result = await host.engine().preview(onProgress, mode);
 				if (generation !== connectionGeneration || password !== host.password)
 					throw new AuthenticationError("连接或密码已改变，请刷新变更。");
 				return result;
 			} catch (error) {
-				verificationCache.clear();
-				cachedPassword = undefined;
+				if (generation === connectionGeneration) {
+					verificationCache.clear();
+					cachedPassword = undefined;
+				}
 				throw error;
 			}
 		},
@@ -221,10 +233,9 @@ export async function registerPlain(plugin: Plugin) {
 		() => void host.openPreview(),
 	);
 	plugin.register(() => {
-		host.connectionChanged();
+		verificationCache.cancel();
+		invalidateViews();
 		credentials.clear();
-		verificationCache.clear();
-		cachedPassword = undefined;
 	});
 	return host;
 }

@@ -30,6 +30,60 @@ export interface DavOptions {
 	commitAllowed?: () => boolean;
 	excludedRoots?: readonly string[];
 }
+
+function strongETag(value: string) {
+	return /^"[\x21\x23-\x7e\x80-\xff]*"$/.test(value);
+}
+
+function davChildren(parent: Element, name: string) {
+	return Array.from(parent.children).filter(
+		(child) => child.namespaceURI === "DAV:" && child.localName === name,
+	);
+}
+
+function listingProperties(entry: Element, seafileObjectIds: boolean) {
+	const ok = /^HTTP\/\d(?:\.\d)? 200(?: |$)/;
+	let type: Element | undefined;
+	const tags: string[] = [];
+	if (davChildren(entry, "status").some((s) => !ok.test(s.textContent ?? "")))
+		throw new Error("Unreadable DAV resource");
+	for (const group of davChildren(entry, "propstat")) {
+		const statuses = davChildren(group, "status");
+		const props = davChildren(group, "prop");
+		const prop = props[0];
+		if (statuses.length !== 1 || props.length !== 1 || !prop)
+			throw new Error("Invalid DAV property status");
+		const status = statuses[0]?.textContent ?? "";
+		if (!ok.test(status)) {
+			// The optional getetag property commonly has its own 404 propstat.
+			if (
+				/^HTTP\/\d(?:\.\d)? (?:403|404)(?: |$)/.test(status) &&
+				prop.children.length === 1 &&
+				davChildren(prop, "getetag").length === 1
+			) {
+				tags.push("");
+				continue;
+			}
+			throw new Error("Partial DAV property failure");
+		}
+		for (const resourceType of davChildren(prop, "resourcetype")) {
+			if (type) throw new Error("Duplicate DAV resource type");
+			type = resourceType;
+		}
+		for (const tag of davChildren(prop, "getetag"))
+			tags.push(tag.children.length ? "" : (tag.textContent?.trim() ?? ""));
+	}
+	if (!type) throw new Error("Missing DAV resource type");
+	let tag = tags.length === 1 ? tags[0] : undefined;
+	// SeafDAV lists the object ID without the quotes its file GET supplies.
+	// This value is only compared with a cached GET, never used for If-Match.
+	if (seafileObjectIds && tag && /^[0-9a-f]{40}$/i.test(tag)) tag = `"${tag}"`;
+	return {
+		folder: davChildren(type, "collection").length > 0,
+		version: tag && strongETag(tag) ? tag : undefined,
+	};
+}
+
 export class WebDavStore implements Store {
 	readonly root: URL;
 	readonly excludedRoots: readonly string[];
@@ -248,11 +302,14 @@ export class WebDavStore implements Store {
 		const etag = res.headers.etag ?? "";
 		return { ...value, version: etag };
 	}
-	async scanRead(path: string, cached?: Seen) {
+	async scanRead(path: string, cached?: Seen, listedVersion?: string) {
+		if (!cached || !strongETag(cached.version))
+			return { seen: await this.read(path), reused: false };
+		if (listedVersion === cached.version)
+			return { seen: { ...cached }, reused: true };
+		if (listedVersion) return { seen: await this.read(path), reused: false };
 		// If-None-Match uses weak comparison. Reuse only when the response also
 		// supplies the identical strong validator for the byte representation.
-		if (!cached || !/^"[\x21\x23-\x7e\x80-\xff]*"$/.test(cached.version))
-			return { seen: await this.read(path), reused: false };
 		const res = await this.call(path, "GET", {
 			"If-None-Match": cached.version,
 		});
@@ -284,7 +341,11 @@ export class WebDavStore implements Store {
 	}
 
 	async list(): Promise<Listing> {
-		const result: Listing = { files: [], excluded: [], folders: [] };
+		const versions = new Map<string, string>();
+		const result: Listing = { files: [], excluded: [], folders: [], versions };
+		const seafileObjectIds =
+			this.root.origin === "https://pan.ustc.edu.cn" &&
+			this.root.pathname.startsWith("/seafdav/");
 		const queue = [""];
 		const seen = new Set<string>();
 		while (queue.length) {
@@ -307,34 +368,20 @@ export class WebDavStore implements Store {
 			);
 			if (
 				xml.getElementsByTagName("parsererror").length ||
-				xml.documentElement.localName !== "multistatus"
+				xml.documentElement.localName !== "multistatus" ||
+				xml.documentElement.namespaceURI !== "DAV:"
 			)
 				throw new Error("Invalid DAV listing");
-			const responses = Array.from(
-				xml.getElementsByTagNameNS("DAV:", "response"),
-			);
+			const responses = davChildren(xml.documentElement, "response");
 			let self = false;
 			const unique = new Set<string>();
 			for (const entry of responses) {
-				const href = entry.getElementsByTagNameNS("DAV:", "href")[0]
-					?.textContent;
-				if (!href) throw new Error("Missing DAV href");
+				const hrefs = davChildren(entry, "href");
+				const href = hrefs[0]?.textContent;
+				if (hrefs.length !== 1 || !href) throw new Error("Invalid DAV href");
 				const u = new URL(href, this.root);
 				const path = this.relativePath(u);
-				const statuses = Array.from(
-					entry.getElementsByTagNameNS("DAV:", "status"),
-				);
-				if (
-					!statuses.length ||
-					statuses.some(
-						(s) => !/^HTTP\/\d(?:\.\d)? 200(?: |$)/.test(s.textContent ?? ""),
-					)
-				)
-					throw new Error("Partial DAV property failure");
-				const type = entry.getElementsByTagNameNS("DAV:", "resourcetype")[0];
-				if (!type) throw new Error("Missing DAV resource type");
-				const folder =
-					type.getElementsByTagNameNS("DAV:", "collection").length > 0;
+				const { folder, version } = listingProperties(entry, seafileObjectIds);
 				if (path === dir) {
 					if (!folder || self) throw new Error("Invalid collection self");
 					self = true;
@@ -357,7 +404,10 @@ export class WebDavStore implements Store {
 				if (folder) {
 					result.folders.push(path);
 					queue.push(path);
-				} else result.files.push(path);
+				} else {
+					result.files.push(path);
+					if (version) versions.set(path, version);
+				}
 			}
 			if (!self) throw new Error("Incomplete listing: collection missing");
 		}

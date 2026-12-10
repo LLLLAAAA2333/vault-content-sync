@@ -16,7 +16,7 @@ export async function startMock({ unsafe = false } = {}) {
 		notModified: 0,
 	};
 	let serial = 0;
-	/** @type {{beforeCommit: null | ((event: {method: string, path: string}) => Promise<void>), loseResponse: boolean, failList: boolean, forbidden: string | null, unauthorized: string | null, truncateGet: boolean, readDelay: number, ignoreConditional: boolean, responseEtag: string | null, notModifiedEtag: string | null, beforeGet: null | ((path: string) => void)}} */
+	/** @type {{beforeCommit: null | ((event: {method: string, path: string}) => Promise<void>), loseResponse: boolean, failList: boolean, forbidden: string | null, unauthorized: string | null, truncateGet: boolean, readDelay: number, ignoreConditional: boolean, responseEtag: string | null, listingEtag: string | null | ((path: string) => string | undefined), notModifiedEtag: string | null, beforeGet: null | ((path: string) => void)}} */
 	const hooks = {
 		beforeCommit: null,
 		loseResponse: false,
@@ -27,6 +27,7 @@ export async function startMock({ unsafe = false } = {}) {
 		readDelay: 0,
 		ignoreConditional: false,
 		responseEtag: null,
+		listingEtag: null,
 		notModifiedEtag: null,
 		beforeGet: null,
 	};
@@ -109,10 +110,18 @@ export async function startMock({ unsafe = false } = {}) {
 					).filter((p) => p !== path && parent(p) === path),
 				];
 				const body = paths
-					.map(
-						(p) =>
-							`<d:response><d:href>/${p.split("/").map(encodeURIComponent).join("/")}${p && dirs.has(p) ? "/" : ""}</d:href><d:propstat><d:prop><d:resourcetype>${dirs.has(p) ? "<d:collection/>" : ""}</d:resourcetype><d:getetag>${xml(files.get(p)?.etag ?? "")}</d:getetag></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>`,
-					)
+					.map((p) => {
+						const tag =
+							typeof hooks.listingEtag === "function"
+								? hooks.listingEtag(p)
+								: (hooks.listingEtag ??
+									hooks.responseEtag ??
+									files.get(p)?.etag);
+						const properties = `<d:resourcetype>${dirs.has(p) ? "<d:collection/>" : ""}</d:resourcetype>${tag ? `<d:getetag>${xml(tag)}</d:getetag>` : ""}`;
+						const missingTag =
+							"<d:propstat><d:prop><d:getetag/></d:prop><d:status>HTTP/1.1 404 Not Found</d:status></d:propstat>";
+						return `<d:response><d:href>/${p.split("/").map(encodeURIComponent).join("/")}${p && dirs.has(p) ? "/" : ""}</d:href><d:propstat><d:prop>${properties}</d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat>${!tag && req.headers.depth !== "0" ? missingTag : ""}</d:response>`;
+					})
 					.join("");
 				res
 					.writeHead(207, { "Content-Type": "application/xml" })

@@ -6,6 +6,7 @@ import {
 	mkdir,
 	readdir,
 	readFile,
+	utimes,
 	writeFile,
 } from "node:fs/promises";
 import net from "node:net";
@@ -128,6 +129,10 @@ try {
 		join(server.documentRoot, "阅读清单.md"),
 		"# 阅读清单\n\n远端新增的笔记。\n",
 	);
+	// mod_dav_fs can return weak GET validators during the modification second.
+	const settled = new Date(Date.now() - 60_000);
+	for (const name of ["共同笔记.md", "阅读清单.md"])
+		await utimes(join(server.documentRoot, name), settled, settled);
 	const listener = net.createServer();
 	listener.listen(0, "127.0.0.1");
 	await once(listener, "listening");
@@ -186,6 +191,27 @@ try {
 	await sidebar.getByRole("button", { name: "刷新变更", exact: true }).click();
 	await sidebar.getByText("待同步 2 · 冲突 1", { exact: true }).waitFor();
 	assert.equal((await readdir(vault)).includes(".plain-sync"), false);
+	// Recreate the renderer and plugin. Only on-disk verification data survives.
+	await page.reload();
+	await page.waitForFunction(
+		() =>
+			globalThis.app?.workspace?.layoutReady &&
+			app.plugins?.plugins?.["vault-content-sync"]?.host,
+	);
+	const restored = await page.evaluate(async ({ password }) => {
+		const host = app.plugins.plugins["vault-content-sync"].host;
+		host.password = password;
+		const result = await host.preview();
+		await host.openPreview();
+		return {
+			local: result.local.reused,
+			remote: result.remote.reused,
+			bytes: result.readBytes,
+		};
+	}, server.credentials);
+	assert.deepEqual(restored, { local: 2, remote: 2, bytes: 0 });
+	await sidebar.getByRole("button", { name: "刷新变更", exact: true }).click();
+	await sidebar.getByText("待同步 2 · 冲突 1", { exact: true }).waitFor();
 	await sidebar
 		.getByRole("button", { name: "提交变更（2）", exact: true })
 		.waitFor();
@@ -287,6 +313,7 @@ try {
 				service: "Apache mod_dav_fs with Basic authentication",
 				checks: [
 					"isolated vault/profile",
+					"zero content bytes after renderer restart and session credential re-entry",
 					"direct commits without a connection probe",
 					"no local state before explicit sync",
 					"pinned footer without overflow",

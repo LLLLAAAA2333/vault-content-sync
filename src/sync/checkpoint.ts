@@ -7,7 +7,7 @@ function hash(value: unknown): value is string {
 function nullableHash(value: unknown): value is string | null {
 	return value === null || hash(value);
 }
-function seen(value: unknown): value is Seen {
+export function isSeen(value: unknown): value is Seen {
 	return (
 		value === null ||
 		(isRecord(value) &&
@@ -29,8 +29,8 @@ function intent(value: unknown, path: string): value is Intent {
 			value.phase === "remote" ||
 			value.phase === "local") &&
 		(value.blocked === undefined || typeof value.blocked === "boolean") &&
-		seen(value.local) &&
-		seen(value.remote) &&
+		isSeen(value.local) &&
+		isSeen(value.remote) &&
 		nullableHash(value.desired) &&
 		nullableHash(value.localDesired)
 	);

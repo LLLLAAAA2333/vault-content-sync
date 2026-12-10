@@ -544,9 +544,10 @@ try {
 	await open(true);
 	// Incremental refresh transfers no unchanged bodies; full verification is explicit.
 	const coldBodies = server.counters.bodies;
+	const coldGets = server.counters.get;
 	await refresh();
 	assert.equal(server.counters.bodies, coldBodies);
-	assert.ok(server.counters.notModified >= 3);
+	assert.equal(server.counters.get, coldGets);
 	assert.match(
 		await page.locator(".ocs-summary").getAttribute("title"),
 		/增量核验.*读取 0 B/,

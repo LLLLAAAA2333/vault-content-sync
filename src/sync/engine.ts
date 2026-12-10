@@ -61,13 +61,17 @@ export class PlainEngine {
 		) => void,
 		mode: VerificationMode = "full",
 	): Promise<Preview> {
-		const scope = JSON.stringify([
-			this.local.identity,
-			this.remote.identity,
-			this.local.excludedRoots ?? [],
-			this.remote.excludedRoots ?? [],
-		]);
-		const ticket = this.verificationCache.begin(scope, mode);
+		const scope = createHash("sha256")
+			.update(
+				JSON.stringify([
+					this.local.identity,
+					this.remote.identity,
+					this.local.excludedRoots ?? [],
+					this.remote.excludedRoots ?? [],
+				]),
+			)
+			.digest("hex");
+		const ticket = await this.verificationCache.begin(scope, mode);
 		try {
 			const state = await this.journal.load();
 			const l = await scan(
@@ -81,10 +85,10 @@ export class PlainEngine {
 				ticket.previous?.remote,
 			);
 			const result = { ...plan(state, l, r), verificationMode: mode };
-			this.verificationCache.finish(ticket.generation, l, r);
+			await this.verificationCache.finish(ticket.generation, l, r);
 			return result;
 		} catch (error) {
-			this.verificationCache.finish(ticket.generation);
+			await this.verificationCache.finish(ticket.generation);
 			throw error;
 		}
 	}
@@ -213,10 +217,9 @@ export class PlainEngine {
 		reviewed: Seen,
 	) {
 		return (
-			(current?.hash ?? null) === (reviewed?.hash ?? null) ||
-			(store === this.local &&
-				isMarkdown(path) &&
-				hashOf(current) === hashOf(reviewed))
+			hashOf(current) === hashOf(reviewed) &&
+			((current?.hash ?? null) === (reviewed?.hash ?? null) ||
+				(store === this.local && isMarkdown(path)))
 		);
 	}
 	private async verified(
@@ -229,7 +232,8 @@ export class PlainEngine {
 		if (
 			conflictReview
 				? !this.matchesReview(store, path, actual, expected)
-				: (actual?.hash ?? null) !== (expected?.hash ?? null)
+				: (actual?.hash ?? null) !== (expected?.hash ?? null) ||
+					hashOf(actual) !== hashOf(expected)
 		)
 			throw new Error("Content changed after preview; compare again");
 		return actual;

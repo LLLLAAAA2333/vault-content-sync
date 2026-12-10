@@ -2,7 +2,7 @@ import { once } from "node:events";
 import { readdir, writeFile } from "node:fs/promises";
 import http from "node:http";
 import { join } from "node:path";
-import { afterEach, expect, it } from "vitest";
+import { afterEach, expect, it, vi } from "vitest";
 import { type ScanProgress, scan } from "@/sync/model";
 import { request, responseText, WebDavStore } from "@/sync/webdav";
 import { verifyWriteAccess } from "@/sync/write-probe";
@@ -28,6 +28,47 @@ const entry =
 	"<d:response><d:href>/notes/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>";
 const xml = (body = entry) =>
 	`<d:multistatus xmlns:d="DAV:">${body}</d:multistatus>`;
+
+it("uses only one unambiguous successful Seafile file ID from a DAV listing", async () => {
+	const id = "ab".repeat(20);
+	const tag = `<d:getetag>${id}</d:getetag>`;
+	const missing =
+		"<d:propstat><d:prop><d:getetag/></d:prop><d:status>HTTP/1.1 404 Not Found</d:status></d:propstat>";
+	const entries = [
+		["ok", tag, ""],
+		["duplicate", tag + tag, ""],
+		["contradictory", tag, missing],
+		["nested", `<d:getetag><d:value>${id}</d:value></d:getetag>`, ""],
+		["weak", `<d:getetag>W/"${id}"</d:getetag>`, ""],
+		["invalid", `<d:getetag>${id}a</d:getetag>`, ""],
+	].map(
+		([name, prop, extra]) =>
+			`<d:response><d:href>/seafdav/notes/${name}.md</d:href><d:propstat><d:prop><d:resourcetype/>${prop}</d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat>${extra}</d:response>`,
+	);
+	const body = xml(
+		entry.replace("/notes/", "/seafdav/notes/") + entries.join(""),
+	);
+	const mock = await serve((_req, res) => res.writeHead(207).end(body));
+	const transport = new WebDavStore({ url: mock.href });
+	const dav = new WebDavStore({
+		url: "https://pan.ustc.edu.cn/seafdav/notes/",
+	});
+	vi.spyOn(dav, "call").mockImplementation(transport.call.bind(transport));
+	const listing = await dav.list();
+	expect(listing.files).toHaveLength(entries.length);
+	expect(listing.versions).toEqual(new Map([["ok.md", `"${id}"`]]));
+});
+
+it("a failed resource type cannot be treated as a readable file with a strong listing tag", async () => {
+	const child =
+		'<d:response><d:href>/notes/n.md</d:href><d:propstat><d:prop><d:resourcetype/></d:prop><d:status>HTTP/1.1 403 Forbidden</d:status></d:propstat><d:propstat><d:prop><d:getetag>"v1"</d:getetag></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>';
+	const url = await serve((_req, res) =>
+		res.writeHead(207).end(xml(entry + child)),
+	);
+	await expect(new WebDavStore({ url: url.href }).list()).rejects.toThrow(
+		"property failure",
+	);
+});
 
 it.each(["%e7%ac%94%e8%ae%b0", "%E7%AC%94%E8%AE%B0", "笔记"])(
 	"accepts equivalent Unicode root href %s",

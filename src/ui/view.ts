@@ -313,6 +313,15 @@ export class PlainPreview extends ItemView {
 		} else {
 			menu.addItem((item) =>
 				item
+					.setTitle("完整核验所有文件")
+					.setIcon("scan-search")
+					.setDisabled(
+						this.busy || !this.host.settings.url || !!this.host.hasInvalidUrl,
+					)
+					.onClick(() => void this.refresh("full")),
+			);
+			menu.addItem((item) =>
+				item
 					.setTitle("显示筛选")
 					.setIcon("list-filter")
 					.setChecked(this.filtersOpen)
@@ -344,7 +353,7 @@ export class PlainPreview extends ItemView {
 		this.status?.setText(
 			progress.phase === "listing"
 				? `正在列出${side}文件…`
-				: `正在读取${side} · ${progress.completed} / ${progress.total} 个文件 · 已读取 ${readVolume(progress.bytes)}`,
+				: `正在核验${side} · ${progress.completed} / ${progress.total} 个文件 · 已读取 ${readVolume(progress.bytes)}`,
 		);
 		if (this.progress) {
 			if (progress.phase === "listing") this.progress.removeAttribute("value");

@@ -47,6 +47,7 @@ export interface Listing {
 	files: string[];
 	excluded: string[];
 	folders: string[];
+	versions?: ReadonlyMap<string, string>;
 }
 export interface Store {
 	readonly writeMode?: WriteMode;
@@ -59,6 +60,7 @@ export interface Store {
 	scanRead?(
 		path: string,
 		cached?: Seen,
+		listedVersion?: string,
 	): Promise<{ seen: Seen; reused: boolean }>;
 	text(path: string, expected: Seen): Promise<string | null>;
 	change(
@@ -188,7 +190,11 @@ export async function scan(
 					if (!path) continue;
 					try {
 						const { seen, reused } = store.scanRead
-							? await store.scanRead(path, previous?.[path])
+							? await store.scanRead(
+									path,
+									previous?.[path],
+									listing.versions?.get(path),
+								)
 							: { seen: await store.read(path), reused: false };
 						if (!seen) throw new Error("Listed file disappeared");
 						result.files[path] = seen;

@@ -4,7 +4,7 @@
 
 ## 内容与同步
 
-当前开发版普通刷新采用会话级增量核验，首次与手动完整核验读取两端全部内容，受控并发为 2；详见下方增量核验契约。所有扩展名参与；排除 `.obsidian`、`.claudian`、`.git`、`.sync_state.json`、`.sync_trash`、`.DS_Store`、`.plain-sync`、`.trash` 和符号链接；同时按宿主 `Vault.configDir` 排除实际配置目录（含自定义目录），不读取或传输其中的内容。任何读取或列表失败均视为未知，不解释成文件缺失。
+0.6.7 的普通刷新复用设备上持久化的核验结果，按 WebDAV 目录批量核对强 ETag，也可识别科大云盘目录中的 Seafile 文件对象 ID。每台设备首次核验和手动完整核验读取两端全部内容，文件读取并发为 2。所有扩展名参与。排除 `.obsidian`、`.claudian`、`.git`、`.sync_state.json`、`.sync_trash`、`.DS_Store`、`.plain-sync`、`.trash`、符号链接，以及宿主 `Vault.configDir` 指定的实际配置目录。任何读取或列表失败均视为未知。当前核验规则见 [WebDAV 同步](WEBDAV_SYNC.md)。
 
 原始 SHA-256 用于写入前核验与恢复。Markdown 另计算共享表示 SHA-256，仅排除开头 YAML 中顶层、精确名为 `updated` 的属性。上传共享表示；下载、采用远端和合并保留原有本机 `updated`，原本没有则保持没有。`doneTime`、`area`、嵌套 `updated`、正文及其他类型文件照常比较。
 
