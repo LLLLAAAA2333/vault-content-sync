@@ -14,16 +14,41 @@ import { join, resolve } from "node:path";
 import { chromium } from "playwright-core";
 import { startApache } from "./apache-server.mjs";
 
-const server = await startApache({ authenticated: true });
+const server = await startApache({ authenticated: true, logRequests: true });
 const root = server.root,
 	vault = join(root, "vault"),
 	profile = join(root, "profile");
 const plugin = join(vault, ".obsidian/plugins/vault-content-sync");
+const manifest = join(server.documentRoot, ".plain-sync/manifest.json");
 const artifacts = resolve("artifacts", `webdav-ui-${Date.now()}`);
 let child, browser, page;
 const errors = [];
 const appearance = {};
 const pause = (ms) => new Promise((done) => setTimeout(done, ms));
+async function reloadPlugin() {
+	await page.reload();
+	await page.waitForFunction(
+		() =>
+			globalThis.app?.workspace?.layoutReady &&
+			app.plugins?.plugins?.["vault-content-sync"]?.host,
+	);
+}
+async function openPreview() {
+	await page.evaluate(async ({ password }) => {
+		const host = app.plugins.plugins["vault-content-sync"].host;
+		host.password = password;
+		await host.openPreview();
+	}, server.credentials);
+}
+async function checkIndexedRefresh(sidebar, writes) {
+	const before = await readFile(server.requestLog, "utf8");
+	await sidebar.getByRole("button", { name: "刷新变更", exact: true }).click();
+	await sidebar
+		.getByText(`待同步 ${writes} · 冲突 0`, { exact: true })
+		.waitFor();
+	const after = await readFile(server.requestLog, "utf8");
+	assert.equal(after.slice(before.length), "GET /.plain-sync/manifest.json\n");
+}
 async function inspectAppearance(sidebar, theme) {
 	appearance[theme] = await sidebar.evaluate((el) => {
 		const context = document.createElement("canvas").getContext("2d");
@@ -182,22 +207,14 @@ try {
 		vault,
 	);
 	await page.waitForFunction(() => app.workspace.layoutReady);
-	await page.evaluate(async ({ password }) => {
-		const host = app.plugins.plugins["vault-content-sync"].host;
-		host.password = password;
-		await host.openPreview();
-	}, server.credentials);
+	await openPreview();
 	const sidebar = page.locator(".ocs-sidebar");
 	await sidebar.getByRole("button", { name: "刷新变更", exact: true }).click();
 	await sidebar.getByText("待同步 2 · 冲突 1", { exact: true }).waitFor();
 	assert.equal((await readdir(vault)).includes(".plain-sync"), false);
+	await assert.rejects(readFile(manifest), { code: "ENOENT" });
 	// Recreate the renderer and plugin. Only on-disk verification data survives.
-	await page.reload();
-	await page.waitForFunction(
-		() =>
-			globalThis.app?.workspace?.layoutReady &&
-			app.plugins?.plugins?.["vault-content-sync"]?.host,
-	);
+	await reloadPlugin();
 	const restored = await page.evaluate(async ({ password }) => {
 		const host = app.plugins.plugins["vault-content-sync"].host;
 		host.password = password;
@@ -212,6 +229,7 @@ try {
 	assert.deepEqual(restored, { local: 2, remote: 2, bytes: 0 });
 	await sidebar.getByRole("button", { name: "刷新变更", exact: true }).click();
 	await sidebar.getByText("待同步 2 · 冲突 1", { exact: true }).waitFor();
+	await assert.rejects(readFile(manifest), { code: "ENOENT" });
 	await sidebar
 		.getByRole("button", { name: "提交变更（2）", exact: true })
 		.waitFor();
@@ -260,6 +278,7 @@ try {
 		await readFile(join(server.documentRoot, "旅行计划.md"), "utf8"),
 		"# 旅行计划\n\n本地新增的行程。\n",
 	);
+	assert.ok(JSON.parse(await readFile(manifest, "utf8")));
 	await page.getByRole("button", { name: "采用远端这段", exact: true }).click();
 	await page.getByRole("button", { name: "提交结果", exact: true }).click();
 	await sidebar
@@ -269,6 +288,7 @@ try {
 		await readFile(join(vault, "共同笔记.md"), "utf8"),
 		"# 共同笔记\n\n远端的安排。\n",
 	);
+	const agreedManifest = await readFile(manifest, "utf8");
 	await sidebar.screenshot({ path: join(artifacts, "sidebar-equal.png") });
 	const lightBackground = await sidebar.evaluate(
 		(el) => getComputedStyle(el.querySelector(".ocs-footer")).backgroundColor,
@@ -292,6 +312,9 @@ try {
 		document.body.classList.remove("theme-dark");
 		document.body.classList.add("theme-light");
 	});
+	const edited = "# 旅行计划\n\n增加一天行程。\n";
+	await writeFile(join(vault, "旅行计划.md"), edited);
+	await checkIndexedRefresh(sidebar, 1);
 	await page.evaluate(() => {
 		app.plugins.plugins["vault-content-sync"].host.password =
 			"wrong-synthetic-password";
@@ -304,6 +327,21 @@ try {
 			.isDisabled(),
 		true,
 	);
+	// Failed authentication cleared the verification cache. Reload for a cold read.
+	await reloadPlugin();
+	await openPreview();
+	await checkIndexedRefresh(sidebar, 1);
+	await sidebar
+		.getByRole("button", { name: "提交变更（1）", exact: true })
+		.click();
+	await confirm("提交");
+	await sidebar.getByText("两端内容一致", { exact: true }).waitFor();
+	assert.equal(
+		await readFile(join(server.documentRoot, "旅行计划.md"), "utf8"),
+		edited,
+	);
+	assert.notEqual(await readFile(manifest, "utf8"), agreedManifest);
+	await checkIndexedRefresh(sidebar, 0);
 	assert.deepEqual(errors, []);
 	await writeFile(
 		join(artifacts, "result.json"),
@@ -322,6 +360,9 @@ try {
 					"per-block conflict resolution and commit",
 					"empty/light/dark screenshots",
 					"invalid credentials clear the commit plan",
+					"remote manifest created only on explicit commit",
+					"one manifest GET per refresh before and after a cold restart",
+					"editing an uploaded note updates the remote file and manifest",
 				],
 				errors,
 				appearance,

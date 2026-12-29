@@ -160,6 +160,8 @@ export async function startMock({ unsafe = false } = {}) {
 						return;
 					}
 					put(path, Buffer.concat(chunks));
+					const etag = hooks.responseEtag ?? current().etag;
+					if (etag) res.setHeader("ETag", etag);
 					counters.put++;
 				} else {
 					files.delete(path);

@@ -25,6 +25,9 @@ function intent(value: unknown, path: string): value is Intent {
 		value.path === path &&
 		typeof value.id === "string" &&
 		/^[a-f0-9-]{36}$/.test(value.id) &&
+		(value.reservation === undefined ||
+			(typeof value.reservation === "string" &&
+				/^[a-f0-9-]{36}$/.test(value.reservation))) &&
 		(value.phase === "prepared" ||
 			value.phase === "remote" ||
 			value.phase === "local") &&

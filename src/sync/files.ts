@@ -273,7 +273,7 @@ export class LocalStore implements Store {
 		expected: Seen,
 		source: string | null,
 		id: string,
-	) {
+	): Promise<undefined> {
 		if (excluded(path, this.excludedRoots)) throw new Error("Excluded target");
 		const target = await this.path(path, true);
 		const displaced = await this.path(

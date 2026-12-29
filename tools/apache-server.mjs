@@ -6,7 +6,10 @@ import net from "node:net";
 import { join, resolve } from "node:path";
 
 /** Real mod_dav_fs, isolated configuration/document root; never starts a system service. */
-export async function startApache({ authenticated = false } = {}) {
+export async function startApache({
+	authenticated = false,
+	logRequests = false,
+} = {}) {
 	const binary = process.env.PLAIN_HTTPD ?? "/opt/homebrew/opt/httpd/bin/httpd";
 	const modules =
 		process.env.PLAIN_HTTPD_MODULES ??
@@ -15,6 +18,7 @@ export async function startApache({ authenticated = false } = {}) {
 	await mkdir("runtime", { recursive: true });
 	const root = await mkdtemp(resolve("runtime/apache-"));
 	const documentRoot = join(root, "htdocs");
+	const requestLog = join(root, "requests.log");
 	await mkdir(documentRoot);
 	const credentials = authenticated
 		? { username: "vcs-synthetic", password: randomUUID() }
@@ -47,7 +51,9 @@ export async function startApache({ authenticated = false } = {}) {
 			"authn_file",
 			"auth_basic",
 			"authz_user",
+			...(logRequests ? ["log_config"] : []),
 		].map((name) => `LoadModule ${name}_module "${modules}/mod_${name}.so"`),
+		...(logRequests ? [`CustomLog "${requestLog}" "%m %U"`] : []),
 		`DocumentRoot "${documentRoot}"`,
 		`DavLockDB "${root}/DavLock"`,
 		`<Directory "${documentRoot}">`,
@@ -89,7 +95,7 @@ export async function startApache({ authenticated = false } = {}) {
 					method: "OPTIONS",
 					signal: AbortSignal.timeout(500),
 				});
-				return { url, root, documentRoot, credentials, stop };
+				return { url, root, documentRoot, credentials, requestLog, stop };
 			} catch {
 				await new Promise((done) => setTimeout(done, 100));
 			}

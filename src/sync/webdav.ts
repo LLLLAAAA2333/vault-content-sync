@@ -9,6 +9,12 @@ import { collectionUrl, isLoopback } from "./connection";
 import { DavLock } from "./dav-lock";
 import { digest, smallText } from "./files";
 import { request, responseText } from "./http";
+import {
+	MANIFEST_PATH,
+	type ManifestStorage,
+	strongETag,
+	WebDavManifest,
+} from "./manifest-storage";
 import { grantedWriteMode, type WriteAccess, writeScope } from "./write-access";
 
 export { request, responseText } from "./http";
@@ -16,6 +22,7 @@ export { request, responseText } from "./http";
 import {
 	excluded,
 	type Listing,
+	META,
 	type Seen,
 	type Store,
 	safePath,
@@ -28,12 +35,11 @@ export interface DavOptions {
 	isolatedMock?: boolean;
 	writeAccess?: WriteAccess;
 	commitAllowed?: () => boolean;
+	useManifest?: boolean;
 	excludedRoots?: readonly string[];
 }
 
-function strongETag(value: string) {
-	return /^"[\x21\x23-\x7e\x80-\xff]*"$/.test(value);
-}
+const manifestAccess = Symbol("WebDAV manifest access");
 
 function davChildren(parent: Element, name: string) {
 	return Array.from(parent.children).filter(
@@ -85,6 +91,7 @@ function listingProperties(entry: Element, seafileObjectIds: boolean) {
 }
 
 export class WebDavStore implements Store {
+	readonly manifest?: ManifestStorage;
 	readonly root: URL;
 	readonly excludedRoots: readonly string[];
 	readonly identity: string;
@@ -258,6 +265,17 @@ export class WebDavStore implements Store {
 		this.access = options.writeAccess;
 		this.commitAllowed = options.commitAllowed;
 		this.scope = writeScope(options);
+		if (options.useManifest !== false && !options.writeAccess) {
+			this.manifest = new WebDavManifest(
+				(path, method, headers, body) =>
+					this.call(path, method, headers, body, manifestAccess),
+				() => {
+					this.checkWriteLease();
+					if (this.writeMode !== "full")
+						throw new Error("当前连接不允许更新云端索引。");
+				},
+			);
+		}
 	}
 	url(path: string) {
 		safePath(path);
@@ -272,8 +290,16 @@ export class WebDavStore implements Store {
 		method: string,
 		headers: Record<string, string> = {},
 		body?: Readable | string,
+		access?: typeof manifestAccess,
 	) {
-		const target = path ? this.url(path) : this.root;
+		// Ordinary file operations must never be able to address synchronization metadata.
+		const metadata =
+			access === manifestAccess && (path === META || path === MANIFEST_PATH);
+		const target = metadata
+			? new URL(path, this.root)
+			: path
+				? this.url(path)
+				: this.root;
 		if (method === "PROPFIND" && !target.pathname.endsWith("/"))
 			target.pathname += "/";
 		const response = await request(
@@ -493,5 +519,12 @@ export class WebDavStore implements Store {
 					? "Remote precondition failed"
 					: `WebDAV mutation HTTP ${status}`,
 			);
+		// RFC 9110 §9.3.4: a successful PUT validator describes the
+		// submitted bytes. Only a fresh, unambiguous strong tag is usable.
+		const tags = res.headersDistinct.etag;
+		const tag = tags?.length === 1 ? tags[0] : undefined;
+		return source && tag && strongETag(tag) && tag !== expected?.version
+			? tag
+			: undefined;
 	}
 }

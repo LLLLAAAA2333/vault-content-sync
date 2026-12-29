@@ -22,7 +22,7 @@ try {
 	s.put("attachment.custom", Buffer.from([0, 255, 13, 10]));
 	const before = await A.preview();
 	await A.run(before);
-	assert.equal(s.counters.put, 0);
+	assert.equal(s.counters.put, 1); // Only the manifest was created.
 	await B.run(await B.preview());
 	await writeFile(join(a, "a.md"), "from A");
 	await writeFile(join(b, "b.md"), "from B");
@@ -32,7 +32,9 @@ try {
 	await B.run(await B.preview());
 	assert.equal(await readFile(join(a, "b.md"), "utf8"), "from B");
 	await writeFile(join(a, "a.md"), "after lost response");
-	s.hooks.loseResponse = true;
+	s.hooks.beforeCommit = async ({ path }) => {
+		if (path === "a.md") s.hooks.loseResponse = true;
+	};
 	await A.run(await A.preview()).catch(() => {});
 	const restart = new core.PlainEngine(new core.LocalStore(a), remote, a);
 	await restart.recover();
@@ -41,7 +43,7 @@ try {
 		passed: true,
 		root,
 		scenario: [
-			"same-byte adoption: zero PUT",
+			"matching content establishes only the cloud index",
 			"binary attachment",
 			"two devices, overlapping additions",
 			"lost response + restart recovery",

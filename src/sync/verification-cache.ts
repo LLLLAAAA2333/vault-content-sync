@@ -61,7 +61,7 @@ export class VerificationCache {
 			remote &&
 			!Object.keys(local.errors).length &&
 			!Object.keys(remote.errors).length
-				? this.copy(local.files, remote.files)
+				? this.copy(local.files, remote.indexed ? {} : remote.files)
 				: undefined;
 		await this.persist(this.snapshot);
 	}

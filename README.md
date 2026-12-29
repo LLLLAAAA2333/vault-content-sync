@@ -4,7 +4,7 @@
 
 Compare notes and attachments in your Obsidian vault with a WebDAV folder by their content. Inspect conflicts and use a conservative line-level three-way merge when a common version exists. The local Markdown top-level `updated` field stays local; other properties and content are compared.
 
-Version **0.6.7** keeps verification results on each computer across restarts. Refresh compares file versions from WebDAV folder listings, including Seafile file object IDs on USTC Cloud Drive. With a matching cached version, refresh skips downloading that file. The plugin rechecks the affected files when you submit changes.
+Version **0.7.0** maintains a shared WebDAV index. Once initialized, an ordinary refresh reads only `.plain-sync/manifest.json` from the server, even on a new computer. Each device still checks its own vault. Comparing and committing changes reads the affected files.
 
 ## Features
 
@@ -24,7 +24,9 @@ Requires **Obsidian desktop 1.14.4+**. The plugin has been used on macOS and doe
 3. Open the sidebar from the ribbon or run **查看文件变化** (View file changes), then click **刷新变更** (Refresh changes).
 4. Open a conflict to compare the two versions. Choose a side for each changed block, choose a whole version, or edit the Markdown result. Click **提交结果** (Commit result) to sync it. Use **提交变更** (Commit changes) for non-conflicting changes.
 
-The first refresh on each computer reads the in-scope files. Obsidian stores their paths, digests, sizes and version markers in its device-local IndexedDB, outside the vault. After a restart, refresh lists each WebDAV folder and compares its file versions in bulk. A strong listing ETag or a Seafile file object ID from USTC Cloud Drive skips the file request when it matches the ETag from the last download. New or changed files are read, and missing or weak listing tags fall back to individual checks. Choose **更多操作 → 完整核验所有文件** (Verify all files) to rebuild the cache from file contents. [WebDAV synchronization](docs/WEBDAV_SYNC.md)
+If the index is missing, refresh lists and verifies the remote files. The first confirmed commit creates the index. When both sides already match, use **提交云端索引** (Commit cloud index) or **确认一致版本** (Confirm matching versions) to record their common versions. New devices still need to download missing files when committing.
+
+**Update all devices to 0.7.0 or later before using the index.** If a web interface, another client or an older plugin changed the remote folder after indexing, run **更多操作 → 完整核验所有文件** (Verify all files) before confirming matching versions or committing changes. A stale index can show a deleted remote file as matching and a later check can propose deleting the local copy. Review transfer directions and deletions before committing. [WebDAV synchronization](docs/WEBDAV_SYNC.md)
 
 ## Network, storage and permissions
 

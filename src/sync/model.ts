@@ -1,4 +1,5 @@
 import { AuthenticationError } from "./auth";
+import type { ManifestStorage } from "./manifest-storage";
 import { dictionary } from "./validation";
 import type { WriteMode } from "./write-access";
 export const META = ".plain-sync";
@@ -50,6 +51,7 @@ export interface Listing {
 	versions?: ReadonlyMap<string, string>;
 }
 export interface Store {
+	readonly manifest?: ManifestStorage;
 	readonly writeMode?: WriteMode;
 	exclusive?<T>(task: () => Promise<T>): Promise<T>;
 	checkWriteLease?(): void;
@@ -63,16 +65,22 @@ export interface Store {
 		listedVersion?: string,
 	): Promise<{ seen: Seen; reused: boolean }>;
 	text(path: string, expected: Seen): Promise<string | null>;
+	/** An unchanged PUT representation may return its strong HTTP validator. */
 	change(
 		path: string,
 		expected: Seen,
 		source: string | null,
 		id: string,
-	): Promise<void>;
+	): Promise<string | undefined>;
 	parked?(id: string): Promise<Seen>;
 	writable: boolean;
 }
 export interface Scan {
+	// Indexed entries have no HTTP validators and need no second device-local copy.
+	indexed?: boolean;
+	// A verified directory scan can seed or repair the index only on explicit commit.
+	rebuild?: { basis: string | null; identity: string };
+	omitted?: string[];
 	reused?: number;
 	files: Record<string, Seen>;
 	excluded: string[];
@@ -82,6 +90,7 @@ export interface Scan {
 }
 export interface Intent {
 	id: string;
+	reservation?: string;
 	path: string;
 	local: Seen;
 	remote: Seen;
@@ -172,6 +181,8 @@ export async function scan(
 	try {
 		onProgress?.({ phase: "listing", completed: 0, total: 0, bytes: 0 });
 		const listing = await store.list();
+		if (store.manifest)
+			result.omitted = listing.excluded.filter((path) => !excluded(path));
 		result.excluded = [...new Set([...result.excluded, ...listing.excluded])];
 		result.folders = listing.folders;
 		let cursor = 0;
@@ -223,22 +234,14 @@ export async function scan(
 	}
 	return result;
 }
-export function plan(state: State, local: Scan, remote: Scan): Preview {
-	const excludedRoots = [...new Set([...local.excluded, ...remote.excluded])];
-	const paths = new Set([
-		...Object.keys(state.baseline),
-		...Object.keys(state.pending),
-		...Object.keys(local.files),
-		...Object.keys(remote.files),
-		...Object.keys(local.errors),
-		...Object.keys(remote.errors),
-	]);
+export function collisionCheck(
+	filePaths: Set<string>,
+	folders: Set<string>,
+	paths: Set<string> = filePaths,
+	excludedRoots: readonly string[] = [],
+) {
 	const spellings = new Map<string, Set<string>>();
-	const filePaths = new Set([
-		...Object.keys(local.files),
-		...Object.keys(remote.files),
-	]);
-	for (const path of [...paths, ...local.folders, ...remote.folders]) {
+	for (const path of [...paths, ...folders]) {
 		if (excluded(path, excludedRoots)) continue;
 		const parts = path.split("/");
 		for (let i = 1; i <= parts.length; i++) {
@@ -249,15 +252,9 @@ export function plan(state: State, local: Scan, remote: Scan): Preview {
 			spellings.set(k, set);
 		}
 	}
-	const incomplete =
-		Object.keys(local.errors).length + Object.keys(remote.errors).length > 0;
-	const rows: Row[] = [...paths].sort().map((path) => {
-		const l = local.files[path] ?? null,
-			r = remote.files[path] ?? null;
-		if (excluded(path, excludedRoots))
-			return { path, local: l, remote: r, kind: "excluded" };
+	return (path: string) => {
 		const parts = path.split("/");
-		const clash =
+		return (
 			parts.some(
 				(_, i) => i > 0 && filePaths.has(parts.slice(0, i).join("/")),
 			) ||
@@ -271,8 +268,38 @@ export function plan(state: State, local: Scan, remote: Scan): Preview {
 							.toLowerCase(),
 					)?.size ?? 0) > 1,
 			) ||
-			local.folders.includes(path) ||
-			remote.folders.includes(path);
+			folders.has(path)
+		);
+	};
+}
+
+export function plan(state: State, local: Scan, remote: Scan): Preview {
+	const excludedRoots = [...new Set([...local.excluded, ...remote.excluded])];
+	const filePaths = new Set([
+		...Object.keys(local.files),
+		...Object.keys(remote.files),
+	]);
+	const paths = new Set([
+		...Object.keys(state.baseline),
+		...Object.keys(state.pending),
+		...filePaths,
+		...Object.keys(local.errors),
+		...Object.keys(remote.errors),
+	]);
+	const collision = collisionCheck(
+		filePaths,
+		new Set([...local.folders, ...remote.folders]),
+		paths,
+		excludedRoots,
+	);
+	const incomplete =
+		Object.keys(local.errors).length + Object.keys(remote.errors).length > 0;
+	const rows: Row[] = [...paths].sort().map((path) => {
+		const l = local.files[path] ?? null,
+			r = remote.files[path] ?? null;
+		if (excluded(path, excludedRoots))
+			return { path, local: l, remote: r, kind: "excluded" };
+		const clash = collision(path);
 		return {
 			path,
 			local: l,

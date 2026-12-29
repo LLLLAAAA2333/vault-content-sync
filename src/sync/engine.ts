@@ -7,6 +7,13 @@ import { isMarkdown, sharedText } from "./content";
 import { digest, hashFile, textFile } from "./files";
 import { localVersion } from "./local-version";
 import {
+	type ConfirmedFile,
+	ManifestPathConflict,
+	previewRemote,
+	publishManifest,
+	reserveManifest,
+} from "./manifest";
+import {
 	excluded,
 	hashOf,
 	type Intent,
@@ -59,7 +66,7 @@ export class PlainEngine {
 		onProgress?: (
 			progress: ScanProgress & { side: "local" | "remote" },
 		) => void,
-		mode: VerificationMode = "full",
+		mode: VerificationMode = this.remote.manifest ? "incremental" : "full",
 	): Promise<Preview> {
 		const scope = createHash("sha256")
 			.update(
@@ -79,8 +86,9 @@ export class PlainEngine {
 				(progress) => onProgress?.({ ...progress, side: "local" }),
 				ticket.previous?.local,
 			);
-			const r = await scan(
+			const r = await previewRemote(
 				this.remote,
+				mode,
 				(progress) => onProgress?.({ ...progress, side: "remote" }),
 				ticket.previous?.remote,
 			);
@@ -107,7 +115,14 @@ export class PlainEngine {
 		};
 		const [local, remote] = await Promise.all([
 			refresh(this.local, preview.local),
-			refresh(this.remote, preview.remote),
+			this.remote.manifest
+				? previewRemote(
+						this.remote,
+						"incremental",
+						undefined,
+						preview.remote.files,
+					)
+				: refresh(this.remote, preview.remote),
 		]);
 		return plan(await this.journal.load(), local, remote);
 	}
@@ -117,7 +132,8 @@ export class PlainEngine {
 		this.requireWriteMode();
 		return this.writing(async () => {
 			const state = await this.journal.load();
-			let completed = 0;
+			const intents: Intent[] = [];
+			const agreements: Row[] = [];
 			if (
 				Object.keys(preview.local.errors).length ||
 				Object.keys(preview.remote.errors).length
@@ -145,17 +161,92 @@ export class PlainEngine {
 				const current = refreshed.get(row.path);
 				if (!current || current.kind !== row.kind)
 					throw new Error("Plan changed; preview again");
-				await this.start(
+				if (row.kind === "equal") {
+					// The initial scan already verified the remote bytes. Archive
+					// the identical shared version from this device for future merges.
+					await this.verified(this.local, row.path, row.local);
+					if (!this.remote.manifest)
+						await this.verified(this.remote, row.path, row.remote);
+					agreements.push(row);
+					continue;
+				}
+				const intent = await this.prepare(
 					state,
 					row,
 					row.kind === "upload" || row.kind === "delete-remote"
 						? hashOf(row.local)
 						: hashOf(row.remote),
 				);
-				completed++;
+				intents.push(intent);
 			}
-			return { completed, remaining: Object.keys(state.pending).length };
+			await this.commit(state, intents, agreements, preview.remote);
+			return {
+				completed: intents.length + agreements.length,
+				remaining: Object.keys(state.pending).length,
+			};
 		});
+	}
+	private async commit(
+		state: State,
+		intents: Intent[],
+		agreements: Row[],
+		reviewed?: Scan,
+	) {
+		if (!intents.length && !agreements.length && !reviewed?.rebuild) return;
+		for (const intent of intents) state.pending[intent.path] = intent;
+		if (intents.length) await this.journal.save(state);
+		const published = await reserveManifest(
+			this.remote,
+			intents,
+			agreements,
+			reviewed,
+		);
+		if (agreements.length) {
+			this.remote.checkWriteLease?.();
+			for (const row of agreements) {
+				state.baseline[row.path] = hashOf(row.local);
+				delete state.pending[row.path];
+			}
+			await this.journal.save(state);
+		}
+		await this.execute(state, intents, false, published);
+	}
+
+	private async execute(
+		state: State,
+		intents: Intent[],
+		recovery: boolean,
+		published: ReadonlySet<string>,
+	) {
+		const completed: ConfirmedFile[] = [];
+		try {
+			for (const intent of intents) {
+				try {
+					const remote = await this.finish(
+						state,
+						intent,
+						recovery,
+						published.has(intent.path),
+					);
+					completed.push({ intent, remote });
+				} catch (error) {
+					if (!recovery || !(error instanceof RecoveryConflict)) throw error;
+					intent.blocked = true;
+					await this.journal.save(state);
+				}
+			}
+		} finally {
+			// A later failed transfer must not undo earlier verified agreements.
+			// Until the cloud acknowledges them the local intents stay recoverable.
+			if (completed.length) {
+				await publishManifest(this.remote, completed);
+				for (const { intent } of completed) {
+					state.baseline[intent.path] = intent.desired;
+					delete state.pending[intent.path];
+				}
+				await this.journal.save(state);
+			}
+		}
 	}
 	async recover(confirmed?: ReadonlyMap<string, string>) {
 		this.requireWriteMode();
@@ -169,6 +260,7 @@ export class PlainEngine {
 		state: State,
 		confirmed?: ReadonlyMap<string, string>,
 	) {
+		const selected: Intent[] = [];
 		for (const intent of Object.values(state.pending)) {
 			if (
 				intent.blocked ||
@@ -178,17 +270,32 @@ export class PlainEngine {
 				(confirmed && confirmed.get(intent.path) !== intent.id)
 			)
 				continue;
+			selected.push(intent);
+		}
+		let published: ReadonlySet<string>;
+		while (selected.length) {
 			try {
-				await this.finish(state, intent, true);
+				published = await reserveManifest(this.remote, selected, []);
 			} catch (error) {
-				if (!(error instanceof RecoveryConflict)) throw error;
-				intent.blocked = true;
+				if (!(error instanceof ManifestPathConflict)) throw error;
+				const index = selected.findIndex(
+					(intent) => intent.path === error.path,
+				);
+				const conflict = selected[index];
+				if (!conflict) throw error;
+				selected.splice(index, 1);
+				conflict.blocked = true;
 				await this.journal.save(state);
+				continue;
 			}
+			await this.execute(state, selected, true, published);
+			break;
 		}
 	}
 	async recordCompletedCommit(path: string): Promise<boolean> {
 		if (this.isExcluded(path)) return false;
+		// Merely opening the comparison cannot acknowledge unpublished cloud changes.
+		if (this.remote.manifest) return false;
 		if ((await this.journal.load()).pending[path]?.phase !== "local")
 			return false;
 		return this.journal.locked(async () => {
@@ -238,7 +345,7 @@ export class PlainEngine {
 			throw new Error("Content changed after preview; compare again");
 		return actual;
 	}
-	private async start(
+	private async prepare(
 		state: State,
 		row: Row,
 		desired: string | null,
@@ -254,15 +361,6 @@ export class PlainEngine {
 			: await this.verified(this.remote, row.path, row.remote);
 		if (desired !== hashOf(r) && !this.remote.writable)
 			throw new Error("Remote writes disabled: capability unknown");
-		if (desired === hashOf(l) && desired === hashOf(r)) {
-			this.remote.checkWriteLease?.();
-			if (state.baseline[row.path] !== desired || state.pending[row.path]) {
-				delete state.pending[row.path];
-				state.baseline[row.path] = desired;
-				await this.journal.save(state);
-			}
-			return;
-		}
 		if (
 			desired &&
 			(await hashFile(this.journal.blob(desired)))?.hash !== desired
@@ -270,6 +368,10 @@ export class PlainEngine {
 			throw new Error("Missing durable target version");
 		const intent: Intent = {
 			id: randomUUID(),
+			// Keep ownership of the original remote reservation even if
+			// resolving an interrupted intent is itself interrupted.
+			reservation:
+				state.pending[row.path]?.reservation ?? state.pending[row.path]?.id,
 			path: row.path,
 			local: l,
 			remote: r,
@@ -277,9 +379,7 @@ export class PlainEngine {
 			localDesired: await localVersion(this.journal, row.path, desired, l),
 			phase: "prepared",
 		};
-		state.pending[row.path] = intent;
-		await this.journal.save(state);
-		await this.finish(state, intent, false);
+		return intent;
 	}
 	private createsFile(intent: Intent): boolean {
 		const { desired, local, remote, localDesired } = intent;
@@ -293,23 +393,38 @@ export class PlainEngine {
 					localDesired === local?.hash))
 		);
 	}
-	private async finish(state: State, intent: Intent, recovery: boolean) {
+	private async recheckRemote(path: string, verified: Seen) {
+		// Only reuse a strong tag from a just-verified body, never the index.
+		if (this.remote.manifest && verified && this.remote.scanRead)
+			return (await this.remote.scanRead(path, verified)).seen;
+		return this.remote.read(path);
+	}
+	private async finish(
+		state: State,
+		intent: Intent,
+		recovery: boolean,
+		published: boolean,
+	) {
 		this.requireWriteMode();
 		this.remote.checkWriteLease?.();
 		const source = intent.desired ? this.journal.blob(intent.desired) : null;
 		const localSource = intent.localDesired
 			? this.journal.blob(intent.localDesired)
 			: null;
+		const target = source ? await hashFile(source) : null;
+		if (source && target?.hash !== intent.desired)
+			throw new RecoveryConflict("Target version corrupt or missing");
 		if (
 			localSource &&
+			localSource !== source &&
 			(await hashFile(localSource))?.hash !== intent.localDesired
 		)
 			throw new RecoveryConflict("Local target version corrupt or missing");
-		if (source && (await hashFile(source))?.hash !== intent.desired)
-			throw new RecoveryConflict("Target version corrupt or missing");
 		// Re-read both sides before any resumed mutation. An unexpected edit freezes the intent.
-		const l = await this.local.read(intent.path),
-			r = await this.remote.read(intent.path);
+		const l = await this.local.read(intent.path);
+		const r = recovery
+			? await this.remote.read(intent.path)
+			: await this.recheckRemote(intent.path, intent.remote);
 		const creationOnly = this.remote.writeMode === "create-only";
 		if (
 			creationOnly &&
@@ -329,7 +444,8 @@ export class PlainEngine {
 				? await this.local.parked?.(intent.id)
 				: null;
 		if (
-			(intent.phase !== "prepared" && hashOf(r) !== intent.desired) ||
+			((published || intent.phase !== "prepared") &&
+				hashOf(r) !== intent.desired) ||
 			(intent.phase === "local" && hashOf(l) !== intent.desired)
 		)
 			throw new RecoveryConflict("Previously confirmed result was edited");
@@ -356,13 +472,22 @@ export class PlainEngine {
 			throw new RecoveryConflict(
 				"Interrupted operation conflicts with a newer edit",
 			);
+		let remoteResult = r;
 		if (hashOf(r) !== intent.desired) {
-			await this.remote.change(intent.path, r, source, intent.id);
-			if (hashOf(await this.remote.read(intent.path)) !== intent.desired)
+			if (r?.hash !== intent.remote?.hash)
+				throw new RecoveryConflict("Remote content changed before write");
+			const tag = await this.remote.change(intent.path, r, source, intent.id);
+			remoteResult = await this.recheckRemote(
+				intent.path,
+				tag && target ? { ...target, version: tag } : null,
+			);
+			if (hashOf(remoteResult) !== intent.desired)
 				throw new RecoveryConflict("Remote result unconfirmed");
 		}
-		intent.phase = "remote";
-		await this.journal.save(state);
+		if (intent.phase === "prepared") {
+			intent.phase = "remote";
+			await this.journal.savePhase(state, intent);
+		}
 		// The local source may have changed while uploading. Keep the intent, do not overwrite it.
 		const local = await this.local.read(intent.path);
 		if (hashOf(local) !== intent.desired) {
@@ -384,10 +509,12 @@ export class PlainEngine {
 				intent.id,
 			);
 		}
-		intent.phase = "local";
-		await this.journal.save(state);
+		if (intent.phase !== "local") {
+			intent.phase = "local";
+			await this.journal.savePhase(state, intent);
+		}
 		const finalLocal = await this.confirmLocalResult(intent, creationOnly);
-		const finalRemote = await this.remote.read(intent.path);
+		const finalRemote = await this.recheckRemote(intent.path, remoteResult);
 		if (
 			hashOf(finalLocal) !== intent.desired ||
 			hashOf(finalRemote) !== intent.desired ||
@@ -397,7 +524,7 @@ export class PlainEngine {
 		)
 			throw new RecoveryConflict("Final agreement unconfirmed");
 		this.remote.checkWriteLease?.();
-		await this.recordAgreement(state, intent);
+		return finalRemote;
 	}
 	private async confirmLocalResult(
 		intent: Intent,
@@ -445,7 +572,7 @@ export class PlainEngine {
 		};
 	}
 
-	async resolve(row: Row, choice: ConflictChoice) {
+	async resolve(row: Row, choice: ConflictChoice, reviewed?: Scan) {
 		this.requireWriteMode();
 		if (this.remote.writeMode === "create-only")
 			throw new Error("Conflict resolution requires full write access");
@@ -529,7 +656,8 @@ export class PlainEngine {
 				).hash;
 			}
 			// Replace any prior pending operation only when the new intent is saved.
-			await this.start(state, row, desired, { local, remote });
+			const intent = await this.prepare(state, row, desired, { local, remote });
+			await this.commit(state, [intent], [], reviewed);
 		});
 	}
 }

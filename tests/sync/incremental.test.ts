@@ -44,7 +44,11 @@ async function seafileFixture(url = seafileUrl) {
 	const transport = new WebDavStore({
 		url: new URL(`${prefix}/`, s.server.url).href,
 	});
-	const dav = new WebDavStore({ url, commitAllowed: () => true });
+	const dav = new WebDavStore({
+		url,
+		commitAllowed: () => true,
+		useManifest: false,
+	});
 	// Keep all HTTP traffic (including conditional writes) on the loopback fixture.
 	const calls = vi
 		.spyOn(dav, "call")
@@ -455,6 +459,7 @@ it("cache scope includes local root, remote identity and exclusions; newly const
 		new PlainEngine(
 			new LocalStore(root, excluded),
 			new WebDavStore({
+				useManifest: false,
 				url: s.server.url,
 				username,
 				password: username ? "synthetic" : "",

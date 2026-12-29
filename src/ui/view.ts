@@ -18,7 +18,7 @@ import { collectionUrl } from "../sync/connection";
 import { credentialScope } from "../sync/credentials";
 
 import type { PlainEngine } from "../sync/engine";
-import type { Preview, Row, ScanProgress } from "../sync/model";
+import type { Preview, Row, Scan, ScanProgress } from "../sync/model";
 import { parseExcludedFolders, type SyncSettings } from "../sync/settings";
 import type { VerificationMode } from "../sync/verification-cache";
 import { modalHint, openConfirmModal } from "./modal";
@@ -47,6 +47,7 @@ export interface PlainHost {
 	openComparison(
 		row: Row,
 		actions?: {
+			reviewed?: () => Scan | undefined;
 			committed?: () => Promise<void>;
 			refresh?: () => Promise<Row | undefined>;
 		},
@@ -270,13 +271,21 @@ export class PlainPreview extends ItemView {
 		}
 		const operations = footer.createDiv({ cls: "ocs-sync-actions" });
 		const current = this.preview;
+		const metadata = current?.remote.rebuild || current?.baselineUpdates;
 		new ButtonComponent(operations)
 			.setButtonText(
-				current?.writes ? `提交变更（${current.writes}）` : "提交变更",
+				current?.writes
+					? `提交变更（${current.writes}）`
+					: current?.remote.rebuild
+						? "提交云端索引"
+						: current?.baselineUpdates
+							? "确认一致版本"
+							: "提交变更",
 			)
 			.setDisabled(
 				this.busy ||
-					!current?.writes ||
+					!current ||
+					(!current.writes && !metadata) ||
 					current.rows.some((r) => r.kind === "unknown"),
 			)
 			.onClick(() => {
@@ -494,6 +503,7 @@ export class PlainPreview extends ItemView {
 				return updated.rows.find((candidate) => candidate.path === row.path);
 			};
 			await this.host.openComparison(row, {
+				reviewed: () => this.preview?.remote,
 				refresh,
 				committed: async () => {
 					try {
@@ -580,7 +590,11 @@ export class PlainPreview extends ItemView {
 	}
 	private async execute(preview: Preview, only?: Row) {
 		const rows = (only ? [only] : preview.rows).filter(isWrite);
-		if (!rows.length || preview.rows.some((row) => row.kind === "unknown"))
+		const agreements = only ? 0 : (preview.baselineUpdates ?? 0);
+		if (
+			(!rows.length && !agreements && !preview.remote.rebuild) ||
+			preview.rows.some((row) => row.kind === "unknown")
+		)
 			return;
 		const uploads = rows.filter((row) => row.kind === "upload").length;
 		const downloads = rows.filter((row) => row.kind === "download").length;
@@ -592,6 +606,12 @@ export class PlainPreview extends ItemView {
 				body: [
 					...(only ? [only.path] : []),
 					`上传 ${uploads} · 下载 ${downloads} · 删除 ${deletes}`,
+					...(preview.remote.rebuild
+						? ["将依据核验结果建立或更新云端文件索引。"]
+						: []),
+					...(agreements
+						? [`为 ${agreements} 个内容一致的文件记录共同版本。`]
+						: []),
 				],
 				confirmLabel: "提交",
 				cancelLabel: "取消",
@@ -600,7 +620,9 @@ export class PlainPreview extends ItemView {
 			return;
 		if (this.preview !== preview) return this.staleConfirmation();
 		await this.work(async () => {
-			await this.host.engine().run({ ...preview, rows, writes: rows.length });
+			await this.host
+				.engine()
+				.run(only ? { ...preview, rows, writes: 1 } : preview);
 			try {
 				this.preview = await this.host.engine().refreshPaths(
 					preview,

@@ -3,7 +3,7 @@ import { mergeText } from "../merge";
 import { AuthenticationError } from "../sync/auth";
 import { isMarkdown } from "../sync/content";
 import type { ConflictChoice, PlainEngine } from "../sync/engine";
-import type { Row } from "../sync/model";
+import type { Row, Scan } from "../sync/model";
 import type { ComparedText } from "./conflict-detail";
 import {
 	compareLines,
@@ -16,6 +16,7 @@ export const COMPARISON_VIEW_TYPE = "vault-content-sync-comparison";
 type Side = "local" | "remote";
 type Block = { rows: DisplayRow[]; changed: boolean; choice?: Side };
 type ReviewActions = {
+	reviewed?: () => Scan | undefined;
 	committed?: () => Promise<void>;
 	refresh?: () => Promise<Row | undefined>;
 };
@@ -173,7 +174,7 @@ export class ComparisonView extends ItemView {
 									throw new Error("连接已改变，请重新打开此文件。");
 								if (await engine.recordCompletedCommit(row.path))
 									return "already-complete";
-								await engine.resolve(row, choice);
+								await engine.resolve(row, choice, actions.reviewed?.());
 								return "applied";
 							},
 							refresh,

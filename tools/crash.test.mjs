@@ -17,7 +17,8 @@ test("SIGKILL after durable intent, followed by delayed server commit and dead-l
 	let enter, release;
 	const hit = new Promise((r) => (enter = r)),
 		gate = new Promise((r) => (release = r));
-	s.hooks.beforeCommit = async () => {
+	s.hooks.beforeCommit = async ({ path }) => {
+		if (path !== "n.md") return;
 		enter();
 		await gate;
 	};
@@ -49,7 +50,7 @@ test("SIGKILL after durable intent, followed by delayed server commit and dead-l
 		);
 		await e.recover();
 		assert.equal(Object.keys((await e.journal.load()).pending).length, 0);
-		assert.equal(s.counters.put, 1);
+		assert.equal(s.counters.put, 3); // reservation, content, publication
 		assert.equal(
 			await readFile(join(root, "n.md"), "utf8"),
 			"synthetic new bytes",

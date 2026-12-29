@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import { once } from "node:events";
 import {
 	copyFile,
@@ -11,6 +12,7 @@ import {
 import net from "node:net";
 import { join, resolve } from "node:path";
 import { chromium } from "playwright-core";
+import core from "../dist/sync-core.cjs";
 import { startMock } from "./mock-server.mjs";
 
 const root = resolve("runtime", `obsidian-${Date.now()}`),
@@ -27,7 +29,7 @@ const server = await startMock();
 let child, browser, page, mainPage;
 await writeFile(
 	join(plugin, "data.json"),
-	JSON.stringify({ url: server.url, username: "", mock: true }),
+	JSON.stringify({ url: server.url, username: "" }),
 );
 await writeFile(
 	join(vault, ".obsidian/community-plugins.json"),
@@ -39,18 +41,12 @@ await writeFile(
 		vaults: { "1234567890abcdef": { path: vault, ts: Date.now(), open: true } },
 	}),
 );
-await writeFile(
-	join(vault, "same.md"),
-	"# 合成测试笔记\n\n这里是正常编辑的笔记区域。\n\n## 今日安排\n\n- 核验两端内容\n- 在侧栏查看冲突\n- 保留本机 updated\n",
-);
-await writeFile(join(vault, "conflict.md"), "local choice");
-await writeFile(join(vault, "upload.md"), "upload");
-server.put(
-	"same.md",
-	"# 合成测试笔记\n\n这里是正常编辑的笔记区域。\n\n## 今日安排\n\n- 核验两端内容\n- 在侧栏查看冲突\n- 保留本机 updated\n",
-);
-server.put("conflict.md", "remote choice");
-server.put("attachment.custom", Buffer.from([0, 255, 10]));
+const sharedNote =
+	"# 合成测试笔记\n\n这里是正常编辑的笔记区域。\n\n## 今日安排\n\n- 核验两端内容\n- 在侧栏查看冲突\n- 保留本机 updated\n";
+await writeFile(join(vault, "same.md"), sharedNote);
+server.put("same.md", sharedNote);
+const manifestPath = ".plain-sync/manifest.json";
+const index = () => JSON.parse(server.files.get(manifestPath).body.toString());
 const errors = [];
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 async function port() {
@@ -129,38 +125,12 @@ async function start() {
 		);
 		throw new Error("Plugin failed to load");
 	}
-	// Exercise the shipped plugin against the fault-injection server only in this fixture.
-	await page.evaluate(
-		({ endpoint, testVault }) => {
-			if (
-				app.vault.adapter.getBasePath() !== testVault ||
-				new URL(endpoint).hostname !== "127.0.0.1"
-			)
-				throw Error("Expected isolated loopback fixture");
-			const host = app.plugins.plugins["vault-content-sync"].host;
-			if (host.writeReady() || host.engine().remote.writable)
-				throw Error("Saved settings must never grant write access");
-			const engine = host.engine;
-			window.vcsTestWrites = true;
-			const mockAllowed = () =>
-				window.vcsTestWrites && host.settings.url === endpoint;
-			host.engine = () => {
-				const result = engine();
-				if (mockAllowed()) {
-					result.remote = new result.remote.constructor({
-						url: endpoint,
-						username: host.settings.username,
-						password: host.password,
-						excludedRoots: result.remote.excludedRoots,
-						isolatedMock: true,
-					});
-				}
-				return result;
-			};
-			const writeReady = host.writeReady;
-			host.writeReady = () => mockAllowed() || writeReady();
-		},
-		{ endpoint: server.url, testVault: vault },
+	await page.waitForFunction(() => app.workspace.layoutReady);
+	assert.equal(
+		await page.evaluate(
+			() => app.plugins.plugins["vault-content-sync"].host.settings.url,
+		),
+		server.url,
 	);
 }
 async function stop() {
@@ -208,21 +178,28 @@ async function confirmButton(name) {
 	}
 	throw new Error("Confirmation window not found");
 }
-async function menuAction(name, path) {
-	await page
-		.getByRole("button", {
-			name: path ? `文件操作：${path}` : "更多操作",
-			exact: true,
-		})
-		.click();
-	await page
-		.locator(".menu-item-title")
-		.getByText(name, { exact: true })
-		.click();
+async function menuAction(name) {
+	await click("更多操作");
+	await page.locator(".menu-item-title").filter({ hasText: name }).click();
 }
-async function open(inspectConnection = false) {
+async function click(name) {
+	await page.getByRole("button", { name, exact: true }).click();
+}
+async function waitForSummary(writes, conflicts) {
+	await page
+		.getByText(`待同步 ${writes} · 冲突 ${conflicts}`, { exact: true })
+		.waitFor();
+}
+async function refresh() {
+	await click("刷新变更");
+	await page.locator(".ocs-summary").waitFor();
+}
+async function submit(writes) {
+	await click(writes ? `提交变更（${writes}）` : "提交云端索引");
+	await confirmButton("提交");
+}
+async function open(checkProgress = false) {
 	mainPage = page;
-	await mainPage.waitForFunction(() => app.workspace.layoutReady === true);
 	await mainPage
 		.locator('.side-dock-ribbon-action[aria-label="Vault Content Sync"]')
 		.click();
@@ -242,9 +219,9 @@ async function open(inspectConnection = false) {
 		0,
 	);
 	assert.equal(await page.locator(".ocs-conflict-detail").count(), 0);
-	if (inspectConnection) server.hooks.readDelay = 150;
-	await page.getByRole("button", { name: "核验内容" }).click();
-	if (inspectConnection) {
+	if (checkProgress) server.hooks.readDelay = 150;
+	await click("刷新变更");
+	if (checkProgress) {
 		await page.waitForFunction(() =>
 			document
 				.querySelector(".ocs-status")
@@ -264,7 +241,6 @@ async function open(inspectConnection = false) {
 }
 try {
 	await start();
-	await page.waitForFunction(() => app.workspace.layoutReady === true);
 	await page.evaluate(() => {
 		app.setting.open();
 		app.setting.openTabById("vault-content-sync");
@@ -295,37 +271,14 @@ try {
 		server.url,
 	);
 	assert.equal(server.counters.propfind, 0);
-	await settingsPage
-		.getByRole("button", { name: "测试连接", exact: true })
-		.click();
-	await settingsPage
-		.getByText("请先在设置中填写有效的 WebDAV 文件夹地址。", { exact: true })
-		.waitFor();
-	assert.equal(server.counters.propfind, 0);
 	await endpoint.fill(server.url);
-	await settingsPage
-		.getByRole("button", { name: "测试连接", exact: true })
-		.click();
-	await settingsPage
-		.getByText("连接正常 · 目录可读，未读取笔记", { exact: true })
-		.waitFor();
-	assert.equal(server.counters.propfind, 1);
-	server.hooks.forbidden = "";
-	await settingsPage
-		.getByRole("button", { name: "测试连接", exact: true })
-		.click();
-	await settingsPage.getByText(/没有访问权限/).waitFor();
+	await settingsPage.getByText("已保存。", { exact: true }).waitFor();
+	assert.equal(server.counters.propfind, 0);
 	assert.equal(server.counters.get, 0);
 	assert.equal(server.counters.put, 0);
 	assert.equal(server.counters.delete, 0);
-	server.hooks.forbidden = null;
 	const password = settingsPage.locator('input[type="password"]');
 	await password.fill("synthetic-session-password");
-	await settingsPage
-		.getByText("当前配置尚未测试。只检查目录，不读取笔记、不写入文件。", {
-			exact: true,
-		})
-		.waitFor();
 	assert.equal(
 		await page.evaluate(
 			() => app.plugins.plugins["vault-content-sync"].host.password,
@@ -341,6 +294,7 @@ try {
 	assert.deepEqual(savedSettings, {
 		url: server.url,
 		username: "",
+		excludedFolders: [],
 		passwordMode: "session",
 		secretName: "",
 		credentialScope: "",
@@ -424,15 +378,8 @@ try {
 	assert.ok(settingNames.some((item) => item.aliases?.includes("password")));
 	assert.deepEqual(
 		settingNames.map((item) => item.name),
-		[
-			"WebDAV 目录 URL",
-			"用户名",
-			"密码",
-			"记住密码",
-			"验证并开启同步",
-			"测试连接",
-		],
-		"Settings expose connection controls and explicit synthetic write verification",
+		["WebDAV 目录 URL", "用户名", "密码", "记住密码", "排除同步文件夹"],
+		"Connection, credentials and folder exclusions are available in settings",
 	);
 	await settingsPage.screenshot({
 		path: join(artifactRoot, "obsidian-settings.png"),
@@ -543,62 +490,30 @@ try {
 	});
 	await open(true);
 	// Incremental refresh transfers no unchanged bodies; full verification is explicit.
+
 	const coldBodies = server.counters.bodies;
-	const coldGets = server.counters.get;
 	await refresh();
 	assert.equal(server.counters.bodies, coldBodies);
-	assert.equal(server.counters.get, coldGets);
-	assert.match(
-		await page.locator(".ocs-summary").getAttribute("title"),
-		/增量核验.*读取 0 B/,
-	);
 	await page.screenshot({
 		path: join(artifactRoot, "obsidian-incremental.png"),
 	});
-	server.put("conflict.md", "remote choice");
+	server.put("same.md", sharedNote);
 	await refresh();
-	assert.equal(
-		server.counters.bodies,
-		coldBodies + 1,
-		"Only the changed validator transfers a body",
-	);
+	assert.equal(server.counters.bodies, coldBodies + 1);
 	await menuAction("完整核验所有文件");
-	await page.waitForFunction(() =>
-		document
-			.querySelector(".ocs-summary")
-			?.getAttribute("title")
-			?.startsWith("完整核验"),
-	);
-	assert.equal(server.counters.bodies, coldBodies + 4);
+	await waitForSummary(0, 0);
+	assert.equal(server.counters.bodies, coldBodies + 2);
 	await page.screenshot({
 		path: join(artifactRoot, "obsidian-full-verification.png"),
 	});
 	await refresh();
-	assert.equal(server.counters.bodies, coldBodies + 4);
-	await page.evaluate(() =>
-		app.commands.executeCommandById("vault-content-sync:verify-full"),
-	);
-	await page.waitForFunction(() =>
-		document
-			.querySelector(".ocs-summary")
-			?.getAttribute("title")
-			?.startsWith("完整核验"),
-	);
-	assert.equal(
-		server.counters.bodies,
-		coldBodies + 7,
-		"Full command reads all bodies",
-	);
+	assert.equal(server.counters.bodies, coldBodies + 2);
 	await page.evaluate(() => {
 		app.plugins.plugins["vault-content-sync"].host.password =
 			"synthetic-cache-invalidation";
 	});
 	await refresh();
-	assert.equal(
-		server.counters.bodies,
-		coldBodies + 10,
-		"Credential changes invalidate shared session cache",
-	);
+	assert.equal(server.counters.bodies, coldBodies + 3);
 	// Root authentication failures must replace old successful/unknown previews.
 	const authBefore = { ...server.counters };
 	await page.evaluate(() => {
@@ -606,7 +521,7 @@ try {
 		h.settings.username = "synthetic-user";
 		h.clearCredentials();
 	});
-	await page.getByRole("button", { name: "核验内容", exact: true }).click();
+	await click("刷新变更");
 	await page
 		.locator(".ocs-status")
 		.filter({ hasText: "尚未填写密码" })
@@ -622,7 +537,7 @@ try {
 			"synthetic-invalid";
 	});
 	server.hooks.unauthorized = "";
-	await page.getByRole("button", { name: "核验内容", exact: true }).click();
+	await click("刷新变更");
 	await page
 		.locator(".ocs-status")
 		.filter({ hasText: "认证失败（HTTP 401）" })
@@ -639,19 +554,8 @@ try {
 		h.clearCredentials();
 	});
 	await refresh();
-	server.hooks.unauthorized = "conflict.md";
-	await page
-		.getByRole("button", { name: "比较内容：conflict.md", exact: true })
-		.click();
-	await page
-		.locator(".ocs-status")
-		.filter({ hasText: "认证失败（HTTP 401）" })
-		.waitFor();
-	assert.equal(await page.locator(".ocs-row, .ocs-summary").count(), 0);
-	server.hooks.unauthorized = null;
-	await refresh();
 	server.hooks.unauthorized = "same.md";
-	await page.getByRole("button", { name: "核验内容", exact: true }).click();
+	await menuAction("完整核验所有文件");
 	await page
 		.locator(".ocs-status")
 		.filter({ hasText: "认证失败（HTTP 401）" })
@@ -670,67 +574,109 @@ try {
 	assert.deepEqual(configuration.local, [configuration.dir]);
 	assert.deepEqual(configuration.remote, [configuration.dir]);
 	assert.equal((await readdir(vault)).includes(".plain-sync"), false);
-	await mainPage.evaluate(() => {
-		window.vcsTestWrites = false;
+	await click("提交云端索引");
+	await confirmButton("取消");
+	assert.equal((await readdir(vault)).includes(".plain-sync"), false);
+	assert.equal(server.counters.put, 0);
+	assert.equal(server.dirs.has(".plain-sync"), false);
+	await submit(0);
+	await waitForSummary(0, 0);
+	assert.deepEqual(Object.keys(index().files), ["same.md"]);
+	assert.equal(server.counters.put, 1);
+	const baseline = await page.evaluate(async () => {
+		const { journal } = app.plugins.plugins["vault-content-sync"].host.engine();
+		return (await journal.load()).baseline;
 	});
-	await page.evaluate(() =>
-		app.workspace
-			.getLeavesOfType("vault-content-sync-changes")[0]
-			.view.refreshPresentation(),
-	);
-	for (const name of [
-		"执行当前计划",
-		"恢复未完成操作",
-		"采用本地",
-		"采用远端",
-		"合并文本",
-	])
-		assert.equal(
-			await page.getByRole("button", { name, exact: true }).count(),
-			0,
-		);
-	await page.getByRole("button", { name: "更多操作", exact: true }).click();
 	assert.equal(
-		await page
-			.locator(".menu-item-title")
-			.filter({ hasText: /^执行当前计划$/ })
-			.count(),
-		0,
+		baseline["same.md"],
+		createHash("sha256").update(sharedNote).digest("hex"),
 	);
-	await sleep(100);
-	await page.keyboard.press("Escape");
-	await sleep(100);
+	assert.equal(baseline["same.md"], index().files["same.md"].hash);
+	await stop();
+	await writeFile(
+		join(vault, "same.md"),
+		"local edit after adopting identical files",
+	);
+	const beforeRestart = { ...server.counters };
+	server.hooks.failList = true;
+	const paths = [];
+	server.hooks.beforeGet = (path) => paths.push(path);
+	await start();
+	await open();
+	await waitForSummary(1, 0);
+	assert.deepEqual(paths, [manifestPath]);
+	assert.equal(server.counters.propfind, beforeRestart.propfind);
+	server.hooks.beforeGet = null;
+	server.hooks.forbidden = manifestPath;
+	await click("刷新变更");
+	await page.locator(".ocs-status").filter({ hasText: "403" }).waitFor();
+	assert.equal(await page.locator(".ocs-row, .ocs-summary").count(), 0);
+	assert.equal(server.counters.put, beforeRestart.put);
+	server.hooks.forbidden = null;
+	await refresh();
+	await waitForSummary(1, 0);
+	await submit(1);
+	await waitForSummary(0, 0);
+	assert.equal(
+		server.files.get("same.md").body.toString(),
+		"local edit after adopting identical files",
+	);
+	console.log("E2E: bootstrapped shared index and published local edit");
+
+	// A second client publishes ordinary files through the same manifest protocol.
+	const otherVault = join(root, "other-vault");
+	await mkdir(otherVault);
+	const other = new core.PlainEngine(
+		new core.LocalStore(otherVault),
+		new core.WebDavStore({ url: server.url, commitAllowed: () => true }),
+		otherVault,
+	);
+	async function syncOther() {
+		const plan = await other.preview();
+		assert.equal(
+			plan.rows.some((row) => ["unknown", "conflict"].includes(row.kind)),
+			false,
+		);
+		await other.run(plan);
+	}
+	await writeFile(join(otherVault, "conflict.md"), "remote choice");
+	await writeFile(
+		join(otherVault, "attachment.custom"),
+		Buffer.from([0, 255, 10]),
+	);
+	await syncOther();
+	await writeFile(join(vault, "conflict.md"), "local choice");
+	await writeFile(join(vault, "upload.md"), "upload");
+	const beforePreview = server.counters.put;
+	await refresh();
+	server.hooks.unauthorized = "conflict.md";
+	await click("处理冲突：conflict.md");
+	await page
+		.locator(".ocs-status")
+		.filter({ hasText: "认证失败（HTTP 401）" })
+		.waitFor();
+	assert.equal(await page.locator(".ocs-row, .ocs-summary").count(), 0);
+	server.hooks.unauthorized = null;
+	await refresh();
+
+	await waitForSummary(2, 1);
 	await page
 		.getByRole("button", { name: "文件操作：conflict.md", exact: true })
 		.press("Enter");
+	await page
+		.locator(".menu-item-title")
+		.filter({ hasText: /^处理冲突$/ })
+		.waitFor();
 	assert.equal(
 		await page
 			.locator(".menu-item-title")
-			.filter({ hasText: /^采用远端$/ })
+			.filter({ hasText: /^同步此文件$/ })
 			.count(),
 		0,
 	);
-	assert.equal(
-		await page
-			.locator(".menu-item-title")
-			.filter({ hasText: /^比较内容$/ })
-			.count(),
-		1,
-	);
-	await sleep(100);
 	await page.keyboard.press("Escape");
-	await sleep(100);
-	await page.screenshot({ path: join(artifactRoot, "obsidian-readonly.png") });
-	await mainPage.evaluate(() => {
-		window.vcsTestWrites = true;
-	});
-	await page.evaluate(() =>
-		app.workspace
-			.getLeavesOfType("vault-content-sync-changes")[0]
-			.view.refreshPresentation(),
-	);
 	await page.screenshot({ path: join(artifactRoot, "obsidian-preview.png") });
-	await page.getByRole("button", { name: "筛选文件", exact: true }).click();
+	await click("筛选文件");
 	const search = page.getByRole("textbox", {
 		name: "筛选文件或路径",
 		exact: true,
@@ -764,128 +710,7 @@ try {
 	);
 	await page.screenshot({ path: join(artifactRoot, "obsidian-narrow.png") });
 	await page.setViewportSize({ width: 900, height: 700 });
-	await page
-		.getByRole("button", { name: "快速预览：conflict.md", exact: true })
-		.click();
-	await page
-		.getByText(
-			"没有共同版本，无法确定冲突行。以下仅为两端内容预览，不会自动合并。",
-			{ exact: true },
-		)
-		.waitFor();
-	assert.equal(
-		await page.getByLabel("本地冲突片段", { exact: true }).innerText(),
-		"local choice",
-	);
-	assert.equal(
-		await page.getByLabel("远端冲突片段", { exact: true }).innerText(),
-		"remote choice",
-	);
-	assert.equal(
-		await mainPage.evaluate(
-			() => app.workspace.getLeavesOfType("vault-content-sync-changes").length,
-		),
-		1,
-	);
-	await page.screenshot({
-		path: join(artifactRoot, "obsidian-sidebar-no-base.png"),
-	});
-	assert.equal(
-		await page
-			.getByRole("button", { name: "快速预览：conflict.md", exact: true })
-			.evaluate((el) => el === document.activeElement),
-		true,
-	);
-	await page
-		.getByRole("button", { name: "快速预览：conflict.md", exact: true })
-		.press("Enter");
-	assert.equal(await page.locator(".ocs-conflict-detail").count(), 0);
-	server.hooks.readDelay = 150;
-	await page
-		.getByRole("button", { name: "快速预览：conflict.md", exact: true })
-		.click();
-	await page.getByText("正在读取并定位冲突…", { exact: true }).waitFor();
-	// Keep the next file-operation control mounted across the delayed response.
-	await page
-		.getByRole("button", { name: "快速预览：conflict.md", exact: true })
-		.press("Tab");
-	const fileMenu = page.getByRole("button", {
-		name: "文件操作：conflict.md",
-		exact: true,
-	});
-	assert.equal(
-		await fileMenu.evaluate((el) => el === document.activeElement),
-		true,
-	);
-	await page
-		.getByText(
-			"没有共同版本，无法确定冲突行。以下仅为两端内容预览，不会自动合并。",
-			{ exact: true },
-		)
-		.waitFor();
-	assert.equal(
-		await fileMenu.evaluate((el) => el === document.activeElement),
-		true,
-	);
-	await page
-		.getByRole("button", { name: "快速预览：conflict.md", exact: true })
-		.click();
-	await page
-		.getByRole("button", { name: "快速预览：conflict.md", exact: true })
-		.click();
-	await page.getByText("正在读取并定位冲突…", { exact: true }).waitFor();
-	const otherFile = page.getByRole("button", {
-		name: "比较内容：upload.md",
-		exact: true,
-	});
-	await otherFile.focus();
-	await page
-		.getByText(
-			"没有共同版本，无法确定冲突行。以下仅为两端内容预览，不会自动合并。",
-			{ exact: true },
-		)
-		.waitFor();
-	assert.equal(
-		await otherFile.evaluate((el) => el === document.activeElement),
-		true,
-	);
-	await page
-		.getByRole("button", { name: "快速预览：conflict.md", exact: true })
-		.click();
-	await page
-		.getByRole("button", { name: "快速预览：conflict.md", exact: true })
-		.click();
-	await page.getByText("正在读取并定位冲突…", { exact: true }).waitFor();
-	await search.focus();
-	await page
-		.getByText(
-			"没有共同版本，无法确定冲突行。以下仅为两端内容预览，不会自动合并。",
-			{ exact: true },
-		)
-		.waitFor();
-	assert.equal(
-		await search.evaluate((el) => el === document.activeElement),
-		true,
-	);
-	await page
-		.getByRole("button", { name: "快速预览：conflict.md", exact: true })
-		.click();
-	await page
-		.getByRole("button", { name: "快速预览：conflict.md", exact: true })
-		.click();
-	await page.getByText("正在读取并定位冲突…", { exact: true }).waitFor();
-
-	await page.getByRole("button", { name: "核验内容", exact: true }).click();
-	await page.waitForFunction(
-		() =>
-			document.querySelector(".ocs-summary") &&
-			!document.querySelector(".ocs-status")?.textContent.includes("正在"),
-	);
-	server.hooks.readDelay = 0;
-	assert.equal(await page.locator(".ocs-conflict-detail").count(), 0);
-	await page
-		.getByRole("button", { name: "比较内容：conflict.md", exact: true })
-		.click();
+	await click("处理冲突：conflict.md");
 	await page
 		.getByRole("region", { name: "本地与远端差异", exact: true })
 		.waitFor();
@@ -939,26 +764,22 @@ try {
 		document.body.classList.remove("theme-light");
 		document.body.classList.add("theme-dark");
 	});
-	await page.locator(".ocs-compare-extras > summary").click();
+
+	const changedLine = (side) =>
+		page.locator(`.ocs-diff-block .ocs-diff-cell.is-${side} code`).first();
+	assert.equal(await changedLine("local").innerText(), "local choice");
+	assert.equal(await changedLine("remote").innerText(), "remote choice");
+	assert.equal(await page.locator(".ocs-compare-extras").count(), 0);
 	assert.equal(
-		await page.getByLabel("本地原文", { exact: true }).inputValue(),
-		"local choice",
+		await page
+			.getByRole("button", { name: "提交结果", exact: true })
+			.isDisabled(),
+		true,
 	);
+	await click("查看差异：upload.md");
+	await page.locator('textarea[aria-label="本地内容"]').waitFor();
 	assert.equal(
-		await page.getByLabel("远端原文", { exact: true }).inputValue(),
-		"remote choice",
-	);
-	assert.equal(
-		await page.getByLabel("本地原文", { exact: true }).getAttribute("readonly"),
-		"",
-	);
-	await page.locator(".ocs-compare-extras > summary").click();
-	await page
-		.getByRole("button", { name: "比较内容：upload.md", exact: true })
-		.click();
-	await page.locator('textarea[aria-label="本地"]').waitFor();
-	assert.equal(
-		await page.getByLabel("本地", { exact: true }).inputValue(),
+		await page.getByLabel("本地内容", { exact: true }).inputValue(),
 		"upload",
 	);
 	assert.equal(
@@ -970,13 +791,9 @@ try {
 	);
 	// A slow earlier request cannot overwrite a later selection or steal focus.
 	server.hooks.readDelay = 150;
-	await page
-		.getByRole("button", { name: "比较内容：conflict.md", exact: true })
-		.click();
-	await page
-		.getByRole("button", { name: "比较内容：upload.md", exact: true })
-		.click();
-	await page.getByLabel("本地", { exact: true }).waitFor();
+	await click("处理冲突：conflict.md");
+	await click("查看差异：upload.md");
+	await page.getByLabel("本地内容", { exact: true }).waitFor();
 	await search.focus();
 	await sleep(350);
 	assert.equal(
@@ -988,30 +805,23 @@ try {
 		true,
 	);
 	server.hooks.readDelay = 0;
-	assert.equal((await readdir(vault)).includes(".plain-sync"), false);
 
-	assert.match(
-		await page.locator(".ocs-summary").innerText(),
-		/待同步 2 · 冲突 1/,
-	);
-	await menuAction("执行当前计划");
-	await confirmButton("返回预览");
-	assert.equal((await readdir(vault)).includes(".plain-sync"), false);
-	assert.equal(server.counters.put, 0);
-	await menuAction("执行当前计划");
-	await confirmButton("执行同步");
-	await page.waitForFunction(() =>
-		document.querySelector(".ocs-summary")?.textContent.includes("待同步 0"),
-	);
+	await waitForSummary(2, 1);
+	await click("提交变更（2）");
+	await confirmButton("取消");
+	assert.equal(server.counters.put, beforePreview);
+	await submit(2);
+	await waitForSummary(0, 1);
+	assert.equal(server.files.get("upload.md").body.toString(), "upload");
 	assert.deepEqual(
 		await readFile(join(vault, "attachment.custom")),
 		Buffer.from([0, 255, 10]),
 	);
-	await menuAction("采用远端", "conflict.md");
-	await confirmButton("应用选择");
-	await page.waitForFunction(() =>
-		document.querySelector(".ocs-summary")?.textContent.includes("冲突 0"),
-	);
+
+	await click("处理冲突：conflict.md");
+	await click("采用远端这段");
+	await click("提交结果");
+	await waitForSummary(0, 0);
 	assert.equal(
 		await readFile(join(vault, "conflict.md"), "utf8"),
 		"remote choice",
@@ -1019,28 +829,35 @@ try {
 
 	// Establish a synthetic shared baseline through the same native controls.
 	const mergeNote = (time, body) => `---\nupdated: ${time}\n---\n${body}`;
-	async function refresh() {
-		await page.getByRole("button", { name: "核验内容" }).click();
-		await page.waitForFunction(
-			() =>
-				!document.querySelector(".ocs-status")?.textContent.includes("正在"),
-		);
-	}
+
 	await writeFile(join(vault, "merge.md"), mergeNote("local", "a\r\nb\n"));
 	await refresh();
-	await menuAction("执行当前计划");
-	await confirmButton("执行同步");
-	await page.waitForFunction(() =>
-		document.querySelector(".ocs-summary")?.textContent.includes("待同步 0"),
+	await submit(1);
+	await waitForSummary(0, 0);
+	async function diverge(local, remote) {
+		await syncOther();
+		await writeFile(join(vault, "merge.md"), local);
+		await writeFile(join(otherVault, "merge.md"), remote);
+		await syncOther();
+		const beforeInspect = server.counters.put;
+		await refresh();
+		await waitForSummary(0, 1);
+		await click("处理冲突：merge.md");
+		await page.locator(".ocs-diff-block").first().waitFor();
+		assert.equal(server.counters.put, beforeInspect);
+	}
+	await diverge(mergeNote("local2", "A\r\nb\n"), "a\r\nB\n");
+	await page.locator(".ocs-compare-extras > summary").click();
+	const shared = page.getByLabel("共同版本", { exact: true });
+	assert.equal(await shared.inputValue(), "a\nb\n");
+	assert.equal(await shared.getAttribute("readonly"), "");
+	await click("手动编辑");
+	assert.equal(
+		await page.getByLabel("合并结果", { exact: true }).inputValue(),
+		"A\nB\n",
 	);
-	await writeFile(join(vault, "merge.md"), mergeNote("local2", "A\r\nb\n"));
-	server.put("merge.md", "a\r\nB\n");
-	await refresh();
-	await menuAction("合并文本", "merge.md");
-	await confirmButton("应用选择");
-	await page.waitForFunction(() =>
-		document.querySelector(".ocs-summary")?.textContent.includes("冲突 0"),
-	);
+	await click("提交结果");
+	await waitForSummary(0, 0);
 	assert.equal(
 		await readFile(join(vault, "merge.md"), "utf8"),
 		mergeNote("local2", "A\r\nB\n"),
@@ -1048,60 +865,15 @@ try {
 	assert.equal(server.files.get("merge.md").body.toString(), "A\r\nB\n");
 	await page.screenshot({ path: join(artifactRoot, "obsidian-merged.png") });
 
-	await writeFile(join(vault, "merge.md"), mergeNote("local3", "L\r\nB\n"));
-	server.put("merge.md", "R\r\nB\n");
-	await refresh();
-	const beforeConflict = server.counters.put;
-	await page
-		.getByRole("button", { name: "快速预览：merge.md", exact: true })
-		.click();
-	await page.getByText("共同版本第 1 行", { exact: true }).waitFor();
+	await diverge(mergeNote("local3", "L\r\nB\n"), "R\r\nB\n");
+	assert.equal(await changedLine("local").innerText(), "L");
+	assert.equal(await changedLine("remote").innerText(), "R");
 	assert.equal(
-		await page.getByLabel("本地冲突片段", { exact: true }).textContent(),
-		"L\r\n",
+		await page
+			.getByRole("button", { name: "提交结果", exact: true })
+			.isDisabled(),
+		true,
 	);
-	assert.equal(
-		await page.getByLabel("远端冲突片段", { exact: true }).textContent(),
-		"R\r\n",
-	);
-	assert.equal(server.counters.put, beforeConflict);
-	await page.screenshot({
-		path: join(artifactRoot, "obsidian-sidebar-conflict.png"),
-	});
-
-	await mainPage.evaluate(() => {
-		window.vcsTestWrites = false;
-	});
-	await page.evaluate(() =>
-		app.workspace
-			.getLeavesOfType("vault-content-sync-changes")[0]
-			.view.refreshPresentation(),
-	);
-	assert.equal(
-		await page.getByRole("button", { name: "合并文本", exact: true }).count(),
-		0,
-	);
-	assert.equal(
-		await page.getByLabel("本地冲突片段", { exact: true }).textContent(),
-		"L\r\n",
-	);
-	await page.screenshot({
-		path: join(artifactRoot, "obsidian-sidebar-readonly-conflict.png"),
-	});
-	await mainPage.evaluate(() => {
-		window.vcsTestWrites = true;
-	});
-	await page.evaluate(() =>
-		app.workspace
-			.getLeavesOfType("vault-content-sync-changes")[0]
-			.view.refreshPresentation(),
-	);
-	await menuAction("合并文本", "merge.md");
-	await confirmButton("应用选择");
-	await page.waitForFunction(() =>
-		document.querySelector(".ocs-status")?.textContent.includes("Overlapping"),
-	);
-	assert.equal(server.counters.put, beforeConflict);
 	assert.equal(
 		await readFile(join(vault, "merge.md"), "utf8"),
 		mergeNote("local3", "L\r\nB\n"),
@@ -1110,42 +882,35 @@ try {
 	await page.screenshot({
 		path: join(artifactRoot, "obsidian-merge-conflict.png"),
 	});
+
+	await click("全部用远端");
+	await click("提交结果");
+	await waitForSummary(0, 0);
 	assert.equal(
-		await page.locator(".ocs-row, .ocs-summary").count(),
-		0,
-		"Failed merge must discard the old plan",
-	);
-	await refresh();
-	await menuAction("采用远端", "merge.md");
-	await confirmButton("应用选择");
-	await page.waitForFunction(() =>
-		document.querySelector(".ocs-summary")?.textContent.includes("冲突 0"),
+		await readFile(join(vault, "merge.md"), "utf8"),
+		mergeNote("local3", "R\r\nB\n"),
 	);
 
-	await writeFile(
-		join(vault, "merge.md"),
-		mergeNote("local4", "RECOVER\r\nB\n"),
-	);
-	server.put("merge.md", "R\r\nRECOVERED\n");
-	await refresh();
-	server.hooks.loseResponse = true;
-	await menuAction("合并文本", "merge.md");
-	await confirmButton("应用选择");
-	await page.waitForFunction(() =>
-		document.querySelector(".ocs-status")?.textContent.includes("操作已停止"),
-	);
-	const writes = server.counters.put;
+	await diverge(mergeNote("local4", "RECOVER\r\nB\n"), "R\r\nRECOVERED\n");
+	let mergeUploads = 0;
+	server.hooks.beforeCommit = async ({ path }) => {
+		if (path === "merge.md" && ++mergeUploads === 1)
+			server.hooks.loseResponse = true;
+	};
+	await click("手动编辑");
+	await click("提交结果");
+	await page.locator(".ocs-resolution-status.is-error").waitFor();
+	assert.equal(mergeUploads, 1);
+	assert.ok(index().pending["merge.md"]);
 	await stop();
 	await start();
 	await open();
-	await menuAction("恢复未完成操作");
+	await menuAction("恢复未完成的提交");
 	await confirmButton("开始恢复");
-	await page.waitForFunction(
-		() =>
-			document.querySelector(".ocs-summary")?.textContent.includes("冲突 0") &&
-			!document.querySelector(".ocs-status")?.textContent.includes("正在"),
-	);
-	assert.equal(server.counters.put, writes);
+	await waitForSummary(0, 0);
+	assert.equal(mergeUploads, 1);
+	assert.deepEqual(index().pending, {});
+	server.hooks.beforeCommit = null;
 	assert.equal(
 		await readFile(join(vault, "merge.md"), "utf8"),
 		mergeNote("local4", "RECOVER\r\nRECOVERED\n"),
@@ -1157,37 +922,28 @@ try {
 	await page.screenshot({ path: join(artifactRoot, "obsidian-recovered.png") });
 	// Presentation fallback and stale reads use synthetic files only.
 	await writeFile(join(vault, "large.md"), "local\n".repeat(1100));
-	server.put("large.md", "remote\n".repeat(1100));
+	await writeFile(join(otherVault, "large.md"), "remote\n".repeat(1100));
+	await syncOther();
 	await refresh();
 	const beforeDisplay = { ...server.counters };
-	await page
-		.getByRole("button", { name: "比较内容：large.md", exact: true })
-		.click();
-	await page
-		.getByText("内容较多，已停止行高亮；以下仍可查看完整已读取文本。", {
-			exact: true,
-		})
-		.waitFor();
+	await click("处理冲突：large.md");
+	await page.locator(".ocs-raw-columns").waitFor();
 	assert.equal(
-		await page.getByLabel("本地", { exact: true }).inputValue(),
+		await page.getByLabel("本地内容", { exact: true }).inputValue(),
 		"local\n".repeat(1100),
 	);
 	assert.equal(
-		await page.getByLabel("远端", { exact: true }).inputValue(),
+		await page.getByLabel("远端内容", { exact: true }).inputValue(),
 		"remote\n".repeat(1100),
 	);
 	await page.screenshot({
 		path: join(artifactRoot, "obsidian-comparison-limited.png"),
 	});
 	await writeFile(join(vault, "large.md"), "changed since preview");
+	await click("处理冲突：large.md");
 	await page
-		.getByRole("button", { name: "比较内容：large.md", exact: true })
-		.click();
-	await page
-		.getByText(
-			"无法读取当前版本，文件或连接可能已变化。请重新核验后再选择文件。",
-			{ exact: true },
-		)
+		.locator(".ocs-compare-notice.is-error")
+		.filter({ hasText: "内容已变化" })
 		.waitFor();
 	assert.equal(
 		await page.locator(".ocs-diff-table, .ocs-raw-columns").count(),
@@ -1198,13 +954,14 @@ try {
 	await page.screenshot({
 		path: join(artifactRoot, "obsidian-comparison-stale.png"),
 	});
+	assert.equal(server.counters.propfind, beforeRestart.propfind);
 	assert.deepEqual(errors, []);
 	const result = {
 		passed: true,
 		root,
 		vault,
 		pluginId: "vault-content-sync",
-		obsidian: "1.14.4 (visible app title)",
+		restartReads: paths,
 		checks: [
 			"declarative settings render and are indexed with English search aliases",
 			"invalid endpoint is not saved; default session password never persists",
@@ -1213,26 +970,25 @@ try {
 			"failed credential config save keeps committed toggle; explicitly clearing saved password survives restart; comparison 401 clears sidebar plan",
 			"isolated vault/profile contain neither UTF-8 nor UTF-16 plaintext test passwords after process exit",
 			"missing password sends no requests; root and mid-read HTTP 401 clear stale previews without unknown-file floods or writes",
-			"opening settings creates no WebDAV requests; explicit connection test sends one Depth 0 request",
-			"connection success, invalid URL and permission error feedback; zero file GET or writes",
+			"settings create no WebDAV requests",
+			"incremental reuse, changed versions, explicit full verification and credential invalidation",
+			"matching files can establish the remote index and a local shared baseline",
+			"after restart a single manifest GET identifies one local edit without listing directories",
+			"an inaccessible index invalidates the preview without writes",
+			"a second client publishes an attachment and an independent conflict",
 			"live read progress, filename search and status filters",
-			"incremental refresh has zero unchanged bodies; one changed validator reads one body; full menu/command bypass cache; credential changes invalidate cache",
-			"persistent native sidebar; no-baseline distinction and precise overlapping conflict snippets",
-			"read-only mode hides all mutation actions",
 			"light and dark themes, narrow layout without horizontal overflow",
 			"preview creates no metadata",
 			"host configuration directory is excluded on both sides",
 			"native preview and execute controls",
 			"cancel confirmation produces zero writes",
-			"main editor comparison tab, aligned diff, lazy raw text, empty persisted view state",
-			"default-closed quick preview; keyboard file menus; settings-only connection test",
-			"quick preview completion preserves focus on same-row actions, another filename and external search",
-			"stale comparison responses cannot overwrite selection or steal keyboard focus",
-			"comparison light/dark/narrow; bounded highlight fallback retains complete text; changed files refuse stale display without writes",
+			"main editor comparison tab, aligned diff, lazy shared version, empty persisted view state",
+			"keyboard file menus, stale comparison responses preserve selection and focus",
+			"bounded highlighting falls back to complete raw text and rejects stale reads",
 			"attachment bytes",
 			"explicit conflict resolution",
 			"native text merge: adjacent replacements, exact mixed endings, local updated",
-			"overlap merge refusal leaves both sides unchanged",
+			"overlapping edits require a choice before submission",
 			"lost merge response visible error",
 			"real process restart and idempotent merged-target recovery",
 		],

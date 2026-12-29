@@ -24,7 +24,13 @@ export async function setup() {
 		b = join(dir, "b");
 	await mkdir(a);
 	await mkdir(b);
-	const remote = new WebDavStore({ url: server.url, isolatedMock: true });
+	// The raw WebDAV suites inject out-of-band edits, faults and listing
+	// responses. The manifest suite uses the plugin's normal commitAllowed store.
+	const remote = new WebDavStore({
+		url: server.url,
+		isolatedMock: true,
+		useManifest: false,
+	});
 	return {
 		dir,
 		a,
